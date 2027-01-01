@@ -98,7 +98,9 @@ configured `context_window` as the SDK model's `context_limit`.
 
 Enable capabilities only after verifying them on the deployment. Boolean
 flags `tools`, `streaming`, `streaming_tools`, `vision`, and
-`reasoning_control` default to false. Choose `none` (default), `json_object`,
+`reasoning_control` default to false. With tools and streaming enabled,
+leaving `streaming_tools` disabled sends tool turns as non-streaming requests.
+Choose `none` (default), `json_object`,
 or `json_schema` for `structured_output`. JSON-object mode supports legacy
 `format="json"`. Typed Pydantic requests require JSON Schema mode.
 The adapter sends `store: false`

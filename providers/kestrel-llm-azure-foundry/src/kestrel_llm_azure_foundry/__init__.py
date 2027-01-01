@@ -205,6 +205,11 @@ def _deployment_capabilities(
     )
     if streaming_tools and not (tools and streaming):
         raise ValueError("Azure Foundry streaming_tools requires both tools and streaming.")
+    tool_streaming_mode = ToolStreamingMode.NONE
+    if tools and streaming:
+        tool_streaming_mode = (
+            ToolStreamingMode.NATIVE_DELTA if streaming_tools else ToolStreamingMode.NONSTREAM_FALLBACK
+        )
     return ProviderCapabilities(
         supports_tools=tools,
         supports_streaming=streaming,
@@ -212,7 +217,7 @@ def _deployment_capabilities(
         supports_structured_output=structured == StructuredOutputMode.JSON_SCHEMA,
         supports_reasoning_control=reasoning,
         structured_output_mode=structured,
-        tool_streaming_mode=ToolStreamingMode.NATIVE_DELTA if streaming_tools else ToolStreamingMode.NONE,
+        tool_streaming_mode=tool_streaming_mode,
         vision_input_mode=VisionInputMode.OPENAI_IMAGE_URL if vision else VisionInputMode.NONE,
         reasoning_control_mode=ReasoningControlMode.EFFORT if reasoning else ReasoningControlMode.NONE,
         notes=(f"Azure Foundry deployment type: {deployment_type}",),
@@ -352,7 +357,6 @@ class AzureFoundryAdapter(LLMAdapter):
         kwargs: dict[str, Any],
         *,
         streaming: bool = False,
-        streaming_tools: bool = False,
     ) -> dict[str, Any]:
         if model != self.model:
             raise ValueError("Azure Foundry can only call the deployment configured for this route.")
@@ -365,8 +369,6 @@ class AzureFoundryAdapter(LLMAdapter):
             tools or any(msg.get("tool_calls") or msg.get("role") == "tool" for msg in messages)
         ):
             raise ValueError("Tools are disabled for this Azure Foundry deployment.")
-        if streaming_tools and tools and caps.tool_streaming_mode != ToolStreamingMode.NATIVE_DELTA:
-            raise ValueError("Streaming tool calls are disabled for this Azure Foundry deployment.")
         if response_format is not None and caps.structured_output_mode != StructuredOutputMode.JSON_SCHEMA:
             raise ValueError("JSON Schema structured output is disabled for this Azure Foundry deployment.")
         if format == "json" and caps.structured_output_mode == StructuredOutputMode.NONE:
@@ -455,9 +457,20 @@ class AzureFoundryAdapter(LLMAdapter):
         response_format: type[BaseModel] | None = None,
         **kwargs: Any,
     ) -> AsyncIterator[str | ToolCallStarted | LLMResponse]:
+        if tools and self._capabilities.tool_streaming_mode == ToolStreamingMode.NONSTREAM_FALLBACK:
+            response = await self.get_response(
+                client, model, messages, tools=tools, response_format=response_format, **kwargs,
+            )
+            if response.tool_calls:
+                for index, tool_call in enumerate(response.tool_calls):
+                    yield ToolCallStarted(index=index, id=tool_call.id, name=tool_call.name)
+            elif response.content:
+                yield response.content
+            yield response
+            return
+
         options = self._request_options(
-            model, messages, tools, None, response_format, kwargs,
-            streaming=True, streaming_tools=True,
+            model, messages, tools, None, response_format, kwargs, streaming=True,
         )
         stream_completion = stream_with_tool_calls if tools else stream_text_only
         async with aclosing(stream_completion(

@@ -384,22 +384,6 @@ async def test_v1_wire_shape_uses_deployment_alias(route, wire, deployed_model, 
         await info.client.close()
 
 
-async def test_streaming_tools_require_an_independent_declaration(route, wire):
-    info = foundry.AzureFoundryAdapter.create_provider({
-        **route, "api_key": "explicit-key", "capabilities": {"tools": True, "streaming": True},
-    })
-    try:
-        assert info.capabilities.supports_tools and info.capabilities.supports_streaming
-        assert info.capabilities.tool_streaming_mode == ToolStreamingMode.NONE
-        with pytest.raises(ValueError, match="Streaming tool calls are disabled"):
-            await anext(info.adapter.get_streaming_response_with_tools(
-                info.client, info.model, MESSAGES, tools=[TOOL],
-            ))
-        assert wire.requests == []
-    finally:
-        await info.client.close()
-
-
 @pytest.mark.parametrize(("parts", "visible"), [
     (["Answer"], "Answer"),
     (["<th", "ink>first ", "<think>nested</thi", "nk> last</thin", "k>A", "nswer"], "Answer"),
@@ -912,5 +896,35 @@ async def test_deepseek_preserves_literal_think_tags(route, wire, prefix, answer
         events = [item async for item in info.adapter.get_streaming_response(info.client, info.model, MESSAGES)]
         assert result.content == expected
         assert "".join(events[:-1]) == events[-1].content == expected
+    finally:
+        await info.client.close()
+
+
+@pytest.mark.parametrize("has_call", [True, False], ids=["tool-call", "answer"])
+async def test_foundry_tool_stream_hands_off_to_one_nonstream_request(route, wire, has_call):
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key", "capabilities": {"tools": True, "streaming": True},
+    })
+    if has_call:
+        reply_with_tools(wire, tool_call('{"status":"ok"}'))
+    try:
+        events = [item async for item in info.adapter.get_streaming_response_with_tools(
+            info.client, info.model, MESSAGES, tools=[TOOL], max_tokens=42,
+        )]
+        [request] = wire.requests
+        body = json.loads(request.content)
+        assert body.get("stream", False) is False
+        assert body["tools"] == [TOOL]
+        assert body["max_completion_tokens"] == 42
+        assert body["store"] is False
+        assert info.capabilities.tool_streaming_mode == ToolStreamingMode.NONSTREAM_FALLBACK
+        assert isinstance(events[-1], LLMResponse)
+        if has_call:
+            assert events[:-1] == [ToolCallStarted(index=0, id="call_1", name="record")]
+            assert events[-1].tool_calls == [ToolCall(id="call_1", name="record", arguments={"status": "ok"})]
+            assert events[-1].stop_reason == "tool_calls"
+        else:
+            assert events[:-1] == [events[-1].content] == ["owned text"]
+            assert events[-1].stop_reason == "stop"
     finally:
         await info.client.close()
