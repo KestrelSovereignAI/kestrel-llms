@@ -209,7 +209,8 @@ async def test_entra_token_is_reused_then_refreshed(route, wire, monkeypatch, en
         ]
         assert credential.get_token.await_args_list == [call("https://cognitiveservices.azure.com/.default")] * 2
         if entra_credential == "managed_identity":
-            managed.assert_called_once_with(client_id=None)
+            managed.assert_called_once()
+            assert managed.call_args.kwargs["client_id"] is None
             default.assert_not_called()
         else:
             default.assert_called_once_with()
@@ -226,7 +227,8 @@ async def test_user_assigned_identity_is_selected_explicitly(route, wire, monkey
         **route, "entra_credential": "managed_identity", "managed_identity_client_id": "owned-id",
     })
     try:
-        managed.assert_called_once_with(client_id="owned-id")
+        managed.assert_called_once()
+        assert managed.call_args.kwargs["client_id"] == "owned-id"
     finally:
         await info.client.close()
 
@@ -1575,5 +1577,49 @@ async def test_foundry_all_completion_requests_stay_at_route_boundary(route, wir
             assert request.url.path == configured.path.rstrip("/") + "/chat/completions"
             assert request.headers.get_list("authorization") == [expected]
             assert "x-proxy-token" not in request.headers
+    finally:
+        await info.client.close()
+
+
+async def test_foundry_managed_identity_request_bypasses_ambient_proxies(route, monkeypatch):
+    from aiohttp.helpers import get_env_proxy_for_url
+    from yarl import URL
+
+    identity_endpoint = URL("http://127.0.0.1:12356/msi/token")
+    proxy = "http://proxy.example.invalid:8080"
+    for name in ("http_proxy", "https_proxy", "all_proxy", "NO_PROXY", "no_proxy", "REQUEST_METHOD",
+                 "IDENTITY_SERVER_THUMBPRINT"):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        monkeypatch.setenv(name, proxy)
+    monkeypatch.setenv("IDENTITY_ENDPOINT", str(identity_endpoint))
+    monkeypatch.setenv("IDENTITY_HEADER", "fake-platform-identity-header")
+    assert str(get_env_proxy_for_url(identity_endpoint)[0]) == proxy
+
+    class IdentityDialIntercepted(BaseException):
+        """Stop before connecting while retaining aiohttp's actual routing decision."""
+
+    identity_requests = []
+
+    async def inspect_connection(_connector, request, **kwargs):
+        identity_requests.append((
+            request.method, request.url, request.proxy,
+            request.headers.get("X-IDENTITY-HEADER") == "fake-platform-identity-header",
+        ))
+        raise IdentityDialIntercepted
+
+    monkeypatch.setattr(aiohttp.TCPConnector, "connect", inspect_connection)
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "entra_credential": "managed_identity", "managed_identity_client_id": "unit-user-assigned",
+    })
+    try:
+        with pytest.raises(IdentityDialIntercepted):
+            await info.adapter.get_response(info.client, info.model, MESSAGES)
+        [(method, destination, actual_proxy, carried_identity_header)] = identity_requests
+        assert method == "GET"
+        assert destination.with_query(None) == identity_endpoint
+        assert destination.query["client_id"] == "unit-user-assigned"
+        assert carried_identity_header
+        assert actual_proxy is None
     finally:
         await info.client.close()

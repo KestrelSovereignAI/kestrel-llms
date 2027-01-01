@@ -13,6 +13,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable, cast
 import openai
 from azure.core.credentials_async import AsyncTokenCredential
 from azure.core.exceptions import ClientAuthenticationError
+from azure.core.pipeline.transport import AioHttpTransport
 from azure.identity.aio import (
     DefaultAzureCredential,
     ManagedIdentityCredential,
@@ -400,7 +401,9 @@ class AzureFoundryAdapter(LLMAdapter):
                 )
         else:
             if entra_credential == "managed_identity":
-                credential = ManagedIdentityCredential(client_id=client_id)
+                credential = ManagedIdentityCredential(
+                    client_id=client_id, transport=AioHttpTransport(use_env_settings=False),
+                )
             else:
                 credential = DefaultAzureCredential()
             api_key = _entra_token_provider(credential, audience)
