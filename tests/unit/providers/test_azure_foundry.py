@@ -1731,3 +1731,53 @@ async def test_foundry_json_object_format_is_consistent_across_stream_paths(rout
             assert body.get("stream", False) is (path != "tool-handoff")
     finally:
         await info.client.close()
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["get_response", "typed-stream"])
+@pytest.mark.parametrize("numeric_type", [float, int], ids=["float", "int"])
+@pytest.mark.parametrize("nested", [False, True], ids=["field", "nested-field"])
+async def test_foundry_typed_integer_literal_does_not_overflow_float(route, wire, streaming, numeric_type, nested):
+    from collections.abc import Iterable
+
+    from pydantic import Field
+
+    class NumericAnswer(BaseModel):
+        value: numeric_type = Field(exclude=True)
+
+    class NestedAnswer(BaseModel):
+        items: Iterable[NumericAnswer]
+
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key",
+        "capabilities": {"streaming": True, "structured_output": "json_schema"},
+    })
+    integer = 10**400
+    content = f'{{"value":{integer}}}'
+    if nested:
+        content = f'{{"items":[{content}]}}'
+    response_format = NestedAnswer if nested else NumericAnswer
+    wire.reply["choices"][0]["message"]["content"] = content
+    wire.frames = [chunk({"content": content}, reason="stop")]
+    events = []
+
+    async def complete():
+        if streaming:
+            async for event in info.adapter.get_streaming_response(
+                info.client, info.model, MESSAGES, response_format=response_format,
+            ):
+                events.append(event)
+            return events[-1]
+        return await info.adapter.get_response(info.client, info.model, MESSAGES, response_format=response_format)
+
+    try:
+        if numeric_type is float:
+            with pytest.raises(LLMProtocolError, match="invalid typed response"):
+                await complete()
+            assert not any(isinstance(event, LLMResponse) for event in events)
+        else:
+            reply = await complete()
+            expected = {"items": [{"value": integer}]} if nested else {"value": integer}
+            assert json.loads(reply.content) == expected
+            assert reply.stop_reason == "stop"
+    finally:
+        await info.client.close()

@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+from collections import deque
+from collections.abc import Iterator, Mapping
 from contextlib import aclosing
+from dataclasses import fields, is_dataclass
 from decimal import Decimal
 from fractions import Fraction
 from typing import Any, AsyncIterator, Awaitable, Callable, cast
@@ -280,6 +284,35 @@ _DecimalSchemaValidator = validators.extend(
 )
 
 
+def _require_finite_floats(model: BaseModel) -> None:
+    """Inspect validated field values before accepting the original JSON."""
+    pending: list[Any] = [model]
+    visited: dict[int, Any] = {}
+    while pending:
+        value = pending.pop()
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                raise ValueError("Typed response contains a non-finite float.")
+            continue
+        identity = id(value)
+        if identity in visited:
+            continue
+        if isinstance(value, BaseModel):
+            pending.extend(vars(value).values())
+            if value.model_extra:
+                pending.extend(value.model_extra.values())
+        elif isinstance(value, Mapping):
+            pending.extend(value.keys())
+            pending.extend(value.values())
+        elif isinstance(value, (list, tuple, set, frozenset, deque, Iterator)):
+            pending.extend(value)
+        elif is_dataclass(value) and not isinstance(value, type):
+            pending.extend(getattr(value, field.name) for field in fields(value))
+        else:
+            continue
+        visited[identity] = value
+
+
 def _check_terminal_completion(
     result: LLMResponse,
     *,
@@ -326,7 +359,8 @@ def _check_terminal_completion(
         decoded = strict_json_loads(result.content, preserve_precision=True)
         wire_schema = strict_json_loads(json.dumps(response_schema, allow_nan=False), preserve_precision=True)
         _DecimalSchemaValidator(wire_schema).validate(decoded)
-        response_format.model_validate_json(result.content, strict=True)
+        validated = response_format.model_validate_json(result.content, strict=True)
+        _require_finite_floats(validated)
     except (SchemaValidationError, ValueError, ArithmeticError, RecursionError):
         raise LLMProtocolError("Azure Foundry returned an invalid typed response.") from None
 
