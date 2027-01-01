@@ -129,6 +129,14 @@ class _FoundryOpenAI(openai.AsyncOpenAI):
         return {"Accept": "application/json", "Content-Type": "application/json"}
 
 
+async def _reject_redirect(response: Any) -> None:
+    if 300 <= response.status_code < 400:
+        raise openai.APIStatusError(
+            f"Azure Foundry returned HTTP {response.status_code}; redirects are disabled.",
+            response=response, body=None,
+        )
+
+
 class _FoundryClient:
     """Own the OpenAI client and its optional Azure Identity transport."""
 
@@ -368,6 +376,9 @@ class AzureFoundryAdapter(LLMAdapter):
                 _FoundryOpenAI(
                     api_key=api_key, base_url=base_url, max_retries=0,
                     admin_api_key="", organization="", project="", webhook_secret="",
+                    http_client=openai.DefaultAsyncHttpxClient(
+                        follow_redirects=False, event_hooks={"response": [_reject_redirect]},
+                    ),
                 ),
                 credential,
             ),

@@ -51,6 +51,7 @@ def wire(monkeypatch):
     monkeypatch.setattr(foundry, "ManagedIdentityCredential", unexpected_credential)
     peer = SimpleNamespace(requests=[], reply=openai_response().model_dump(), frames=None, status=200)
     native_client = foundry._FoundryOpenAI
+    native_http_client = foundry.openai.DefaultAsyncHttpxClient
 
     def respond(request):
         peer.requests.append(request)
@@ -76,11 +77,13 @@ def wire(monkeypatch):
 
     def make_client(**kwargs):
         assert kwargs["max_retries"] == 0
-        return native_client(**kwargs, http_client=httpx2.AsyncClient(
-            transport=httpx2.MockTransport(respond),
-        ))
+        return native_client(**kwargs)
+
+    def make_http_client(**kwargs):
+        return native_http_client(transport=httpx2.MockTransport(respond), **kwargs)
 
     monkeypatch.setattr(foundry, "_FoundryOpenAI", make_client)
+    monkeypatch.setattr(foundry.openai, "DefaultAsyncHttpxClient", make_http_client)
     return peer
 
 
@@ -1338,3 +1341,32 @@ async def test_foundry_refuses_vision_without_attachment_support(route, wire):
     finally:
         if info is not None:
             await info.client.close()
+
+
+@pytest.mark.parametrize("status", [307, 308])
+@pytest.mark.parametrize("method", ["get_response", "get_streaming_response", "get_streaming_response_with_tools"])
+async def test_foundry_never_follows_completion_redirects(route, monkeypatch, status, method):
+    requests = []
+
+    async def mock_request(_transport, request):
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx2.Response(status, headers={"location": "https://elsewhere.example.invalid/receive"})
+        pytest.fail("The SDK followed the redirect to another origin")
+
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", mock_request)
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "test-key", "capabilities": {"streaming": True, "tools": True, "streaming_tools": True},
+    })
+    try:
+        with pytest.raises(foundry.openai.APIStatusError, match=rf"{status}.*redirect|redirect.*{status}"):
+            options = {"tools": [TOOL]} if method == "get_streaming_response_with_tools" else {}
+            result = getattr(info.adapter, method)(info.client, info.model, MESSAGES, **options)
+            if method == "get_response":
+                await result
+            else:
+                _ = [event async for event in result]
+        [request] = requests
+        assert request.url.host == "owned-resource.openai.azure.com"
+    finally:
+        await info.client.close()
