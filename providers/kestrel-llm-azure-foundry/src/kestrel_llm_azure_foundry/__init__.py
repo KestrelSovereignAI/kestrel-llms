@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from contextlib import aclosing
@@ -15,7 +16,9 @@ from azure.identity.aio import (
     ManagedIdentityCredential,
     get_bearer_token_provider,
 )
-from pydantic import BaseModel, ValidationError
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import ValidationError as SchemaValidationError
+from pydantic import BaseModel
 
 from kestrel_llm_openai_compat import (
     STANDARD_COMPLETION_KWARGS,
@@ -24,6 +27,7 @@ from kestrel_llm_openai_compat import (
     reject_tools_in_text_stream,
     stream_text_only,
     stream_with_tool_calls,
+    strict_json_schema,
     to_llm_response,
 )
 from kestrel_sdk.llm import (
@@ -224,8 +228,10 @@ def _deployment_capabilities(
     )
 
 
-def _validate_typed_response(result: LLMResponse, response_format: type[BaseModel] | None) -> None:
-    if response_format is None or result.stop_reason != "stop" or result.has_tool_calls:
+def _validate_typed_response(
+    result: LLMResponse, response_format: type[BaseModel] | None, response_schema: dict[str, Any] | None,
+) -> None:
+    if response_format is None or response_schema is None or result.stop_reason != "stop" or result.has_tool_calls:
         return
     raw = result.raw
     refusal = raw.get("refusal") if isinstance(raw, dict) else (
@@ -236,8 +242,9 @@ def _validate_typed_response(result: LLMResponse, response_format: type[BaseMode
     if result.content is None:
         raise LLMProtocolError("Azure Foundry returned no content for a typed response.")
     try:
+        Draft202012Validator(response_schema).validate(json.loads(result.content))
         response_format.model_validate_json(result.content, strict=True)
-    except ValidationError:
+    except (SchemaValidationError, ValueError, RecursionError):
         raise LLMProtocolError("Azure Foundry returned an invalid typed response.") from None
 
 
@@ -410,11 +417,13 @@ class AzureFoundryAdapter(LLMAdapter):
         options = self._request_options(
             model, messages, tools, format, response_format, kwargs,
         )
+        response_schema = strict_json_schema(response_format) if response_format is not None else None
         response = await client.chat.completions.create(
             model=model,
             messages=normalize_messages(messages),
             **completion_kwargs(
-                format, tools, response_format, options, passthrough_keys=_PASSTHROUGH, strict_schema=True,
+                format, tools, response_format, options, passthrough_keys=_PASSTHROUGH,
+                response_schema=response_schema,
             ),
         )
         result = to_llm_response(
@@ -422,7 +431,7 @@ class AzureFoundryAdapter(LLMAdapter):
         )
         if not tools and (result.has_tool_calls or result.stop_reason in {"tool_calls", "function_call"}):
             raise LLMProtocolError("Azure Foundry returned tool evidence without a tool request.")
-        _validate_typed_response(result, response_format)
+        _validate_typed_response(result, response_format, response_schema)
         return result
 
     async def get_streaming_response(
@@ -438,14 +447,15 @@ class AzureFoundryAdapter(LLMAdapter):
         options = self._request_options(
             model, messages, tools, None, response_format, kwargs, streaming=True,
         )
+        response_schema = strict_json_schema(response_format) if response_format is not None else None
         async with aclosing(stream_text_only(
             client, model, messages, tools, response_format, passthrough_keys=_PASSTHROUGH,
-            strict_schema=True, capture_refusal=response_format is not None,
+            response_schema=response_schema, capture_refusal=response_format is not None,
             **self._content_filters(), **options,
         )) as stream:
             async for item in stream:
                 if isinstance(item, LLMResponse):
-                    _validate_typed_response(item, response_format)
+                    _validate_typed_response(item, response_format, response_schema)
                 yield item
 
     async def get_streaming_response_with_tools(
@@ -472,13 +482,14 @@ class AzureFoundryAdapter(LLMAdapter):
         options = self._request_options(
             model, messages, tools, None, response_format, kwargs, streaming=True,
         )
+        response_schema = strict_json_schema(response_format) if response_format is not None else None
         stream_completion = stream_with_tool_calls if tools else stream_text_only
         async with aclosing(stream_completion(
             client, model, messages, tools, response_format, passthrough_keys=_PASSTHROUGH,
-            strict_tool_calls=True, strict_schema=True, capture_refusal=response_format is not None,
+            strict_tool_calls=True, response_schema=response_schema, capture_refusal=response_format is not None,
             **self._content_filters(), **options,
         )) as stream:
             async for item in stream:
                 if isinstance(item, LLMResponse):
-                    _validate_typed_response(item, response_format)
+                    _validate_typed_response(item, response_format, response_schema)
                 yield item

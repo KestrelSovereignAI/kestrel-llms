@@ -928,3 +928,74 @@ async def test_foundry_tool_stream_hands_off_to_one_nonstream_request(route, wir
             assert events[-1].stop_reason == "stop"
     finally:
         await info.client.close()
+
+
+@pytest.mark.parametrize("method", ["get_response", "get_streaming_response", "get_streaming_response_with_tools"])
+@pytest.mark.parametrize("content", [
+    '{"status":"ok"}',
+    '{"status":"ok","entries":[{}]}',
+    '{"status":"ok","entries":[{"note":null,"score":0,"extra":1}],"extra":2}',
+    '{"status":"ok","entries":[{"note":null,"score":0,"extra":1}],"fallback":null}',
+    '{"entries":[{"note":null,"score":0}],"fallback":null,"extra":2}',
+    '{"entries":[{"note":null,"score":0}],"fallback":null}',
+])
+async def test_foundry_rejects_missing_or_extra_properties_in_typed_replies(route, wire, method, content):
+    class DefaultedAnswer(NestedAnswer):
+        status: str = "ok"
+
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key",
+        "capabilities": {"streaming": True, "structured_output": "json_schema"},
+    })
+    wire.reply["choices"][0]["message"]["content"] = content
+    wire.frames = [chunk({"content": content}), chunk({}, reason="stop")]
+    try:
+        events = []
+        with pytest.raises(LLMProtocolError, match="invalid typed response"):
+            reply = getattr(info.adapter, method)(info.client, info.model, MESSAGES, response_format=DefaultedAnswer)
+            if method == "get_response":
+                await reply
+            else:
+                async for event in reply:
+                    events.append(event)
+        assert not any(isinstance(event, LLMResponse) for event in events)
+    finally:
+        await info.client.close()
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_foundry_validates_the_single_schema_generated_for_the_request(route, wire, monkeypatch, streaming):
+    from copy import deepcopy
+
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key",
+        "capabilities": {"streaming": True, "structured_output": "json_schema"},
+    })
+    original = NestedAnswer.model_json_schema()
+    original["properties"]["entries"]["minItems"] = 1
+    builder = Mock(side_effect=lambda: deepcopy(original))
+    monkeypatch.setattr(NestedAnswer, "model_json_schema", builder)
+    valid = '{"entries":[{"note":null,"score":0}],"fallback":null}'
+    invalid = '{"entries":[],"fallback":null}'
+
+    async def request(content):
+        wire.reply["choices"][0]["message"]["content"] = content
+        wire.frames = [chunk({"content": content}), chunk({}, reason="stop")]
+        if streaming:
+            events = [item async for item in info.adapter.get_streaming_response(
+                info.client, info.model, MESSAGES, response_format=NestedAnswer,
+            )]
+            return events[-1]
+        return await info.adapter.get_response(info.client, info.model, MESSAGES, response_format=NestedAnswer)
+
+    try:
+        assert (await request(valid)).content == valid
+        builder.assert_called_once_with()
+        builder.reset_mock()
+        with pytest.raises(LLMProtocolError, match="invalid typed response"):
+            await request(invalid)
+        builder.assert_called_once_with()
+        schema = json.loads(wire.requests[-1].content)["response_format"]["json_schema"]["schema"]
+        assert schema["properties"]["entries"]["minItems"] == 1
+    finally:
+        await info.client.close()

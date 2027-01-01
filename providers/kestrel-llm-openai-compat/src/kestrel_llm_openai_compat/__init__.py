@@ -124,6 +124,12 @@ def _normalize_strict_schema(schema: Dict[str, Any]) -> None:
             _normalize_strict_schema(child)
 
 
+def strict_json_schema(response_format: Type[BaseModel]) -> Dict[str, Any]:
+    schema = response_format.model_json_schema()
+    _normalize_strict_schema(schema)
+    return schema
+
+
 def completion_kwargs(
     format: Optional[str],
     tools: Optional[List[Dict[str, Any]]],
@@ -132,13 +138,16 @@ def completion_kwargs(
     passthrough_keys: Iterable[str] = STANDARD_COMPLETION_KWARGS,
     *,
     strict_schema: bool = False,
+    response_schema: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     extra: Dict[str, Any] = {}
     if response_format is not None and issubclass(response_format, BaseModel):
-        schema = response_format.model_json_schema()
-        if strict_schema:
-            _normalize_strict_schema(schema)
+        if response_schema is not None:
+            schema = response_schema
+        elif strict_schema:
+            schema = strict_json_schema(response_format)
         else:
+            schema = response_format.model_json_schema()
             schema["additionalProperties"] = False
         extra["response_format"] = {
             "type": "json_schema",
@@ -291,6 +300,7 @@ async def stream_with_tool_calls(
     content_filter: Optional[ContentFilter] = None,
     finalize_content: Optional[Callable[[], str]] = None,
     strict_schema: bool = False,
+    response_schema: Optional[Dict[str, Any]] = None,
     capture_refusal: bool = False,
     **kwargs: Any,
 ) -> AsyncIterator[Union[str, ToolCallStarted, LLMResponse]]:
@@ -304,6 +314,7 @@ async def stream_with_tool_calls(
     """
     extra = completion_kwargs(
         None, tools, response_format, kwargs, passthrough_keys=passthrough_keys, strict_schema=strict_schema,
+        response_schema=response_schema,
     )
     extra["stream_options"] = {"include_usage": True}
     stream = await client.chat.completions.create(
