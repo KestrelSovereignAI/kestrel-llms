@@ -6,6 +6,8 @@ import json
 import os
 import re
 from contextlib import aclosing
+from decimal import Decimal
+from fractions import Fraction
 from typing import Any, AsyncIterator, Awaitable, Callable, cast
 
 import openai
@@ -16,7 +18,7 @@ from azure.identity.aio import (
     ManagedIdentityCredential,
     get_bearer_token_provider,
 )
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, validators
 from jsonschema.exceptions import ValidationError as SchemaValidationError
 from pydantic import BaseModel
 
@@ -256,6 +258,27 @@ class AzureFoundryRefusalError(LLMProtocolError):
         self.stop_reason = stop_reason
 
 
+def _is_schema_integer(_checker: Any, value: Any) -> bool:
+    if isinstance(value, Decimal):
+        return value == value.to_integral_value()
+    return Draft202012Validator.TYPE_CHECKER.is_type(value, "integer")
+
+
+def _validate_multiple_of(validator, divisor, value, _schema):
+    if validator.is_type(value, "number") and value:
+        magnitude = value.copy_abs() if isinstance(value, Decimal) else abs(value)
+        # A very small exponent can make the exact fraction needlessly large.
+        if magnitude < divisor or (Fraction(value) / Fraction(divisor)).denominator != 1:
+            yield SchemaValidationError("JSON number is not an exact multiple of the schema value.")
+
+
+_DecimalSchemaValidator = validators.extend(
+    Draft202012Validator,
+    validators={"multipleOf": _validate_multiple_of},
+    type_checker=Draft202012Validator.TYPE_CHECKER.redefine("integer", _is_schema_integer),
+)
+
+
 def _check_terminal_completion(
     result: LLMResponse,
     *,
@@ -299,11 +322,11 @@ def _check_terminal_completion(
     if result.content is None:
         raise LLMProtocolError("Azure Foundry returned no content for a typed response.")
     try:
-        decoded = strict_json_loads(result.content)
-        Draft202012Validator(response_schema).validate(decoded)
-        # Preserve Pydantic's strict JSON-mode conversions on the checked value.
-        response_format.model_validate_json(json.dumps(decoded, allow_nan=False), strict=True)
-    except (SchemaValidationError, ValueError, RecursionError):
+        decoded = strict_json_loads(result.content, preserve_precision=True)
+        wire_schema = strict_json_loads(json.dumps(response_schema, allow_nan=False), preserve_precision=True)
+        _DecimalSchemaValidator(wire_schema).validate(decoded)
+        response_format.model_validate_json(result.content, strict=True)
+    except (SchemaValidationError, ValueError, ArithmeticError, RecursionError):
         raise LLMProtocolError("Azure Foundry returned an invalid typed response.") from None
 
 

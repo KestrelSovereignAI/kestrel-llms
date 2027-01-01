@@ -6,6 +6,7 @@ import json
 import math
 import re
 from contextlib import aclosing
+from decimal import Decimal, InvalidOperation
 from typing import (
     Any,
     AsyncIterator,
@@ -225,11 +226,30 @@ def _finite_json_float(value: str) -> float:
     return parsed
 
 
-def strict_json_loads(text: str) -> Any:
-    """Decode JSON with unique object keys and finite numbers."""
+def _finite_json_decimal(value: str) -> Decimal:
+    # Keep the same finite-range guard without using the rounded result.
+    _finite_json_float(value)
+    try:
+        return Decimal(value)
+    except InvalidOperation as error:
+        raise ValueError("JSON number cannot be represented as a finite decimal.") from error
+
+
+def _json_integer_decimal(value: str) -> Decimal:
+    # Keep the standard decoder's integer length guard.
+    return Decimal(int(value))
+
+
+def strict_json_loads(text: str, *, preserve_precision: bool = False) -> Any:
+    """Decode JSON with unique keys and finite numbers.
+
+    Precision mode retains all numeric tokens as Decimal while preserving
+    the default decoder's finite float range and integer length checks.
+    """
     return json.loads(
         text, object_pairs_hook=_unique_json_object, parse_constant=_reject_json_constant,
-        parse_float=_finite_json_float,
+        parse_float=_finite_json_decimal if preserve_precision else _finite_json_float,
+        parse_int=_json_integer_decimal if preserve_precision else int,
     )
 
 

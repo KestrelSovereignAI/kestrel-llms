@@ -1370,3 +1370,61 @@ async def test_foundry_never_follows_completion_redirects(route, monkeypatch, st
         assert request.url.host == "owned-resource.openai.azure.com"
     finally:
         await info.client.close()
+
+
+@pytest.mark.parametrize("method", ["get_response", "get_streaming_response", "get_streaming_response_with_tools"])
+@pytest.mark.parametrize(("constraints", "valid", "invalid"), [
+    ({"enum": [0.0, 0.1, 1.0]}, ("0.0", "1e-1", "1.0"), ("1e-400", "1.00000000000000000000000000001")),
+    ({"type": "integer"}, ("1.00", "2e1"), ("1e-400", "1.00000000000000000000000000001")),
+    ({"multipleOf": 0.1}, ("0", "3e-1", "1e300"), ("1e-400", "0.30000000000000000000000000001")),
+    ({"maximum": 0.1}, ("0.1", "0.09"), ("0.10000000000000000000000000001",)),
+], ids=["enum", "integer", "multiple", "maximum"])
+async def test_foundry_validates_typed_numbers_at_wire_precision(
+    route, wire, monkeypatch, method, constraints, valid, invalid,
+):
+    class NumericAnswer(BaseModel):
+        value: float
+
+    schema = NumericAnswer.model_json_schema()
+    schema["properties"]["value"].update(constraints)
+    monkeypatch.setattr(NumericAnswer, "model_json_schema", lambda: schema)
+    validate_model = Mock(wraps=NumericAnswer.model_validate_json)
+    monkeypatch.setattr(NumericAnswer, "model_validate_json", validate_model)
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key",
+        "capabilities": {"streaming": True, "structured_output": "json_schema"},
+    })
+
+    async def complete(value):
+        content = f'{{"value":{value}}}'
+        wire.reply["choices"][0]["message"]["content"] = content
+        wire.frames = [chunk({"content": content}, reason="stop")]
+        result = getattr(info.adapter, method)(info.client, info.model, MESSAGES, response_format=NumericAnswer)
+        if method == "get_response":
+            return await result
+        return [event async for event in result][-1]
+
+    try:
+        for value in valid:
+            original = f'{{"value":{value}}}'
+            assert (await complete(value)).content == original
+            validate_model.assert_called_with(original, strict=True)
+        validate_model.reset_mock()
+        for value in invalid:
+            with pytest.raises(LLMProtocolError, match="invalid typed response"):
+                await complete(value)
+        validate_model.assert_not_called()
+    finally:
+        await info.client.close()
+
+
+def test_strict_json_precision_mode_retains_numeric_tokens():
+    from decimal import Decimal
+
+    from kestrel_llm_openai_compat import strict_json_loads
+
+    payload = "[9007199254740993,1e-400,0.1]"
+    decoded = strict_json_loads(payload, preserve_precision=True)
+    assert all(type(number) is Decimal for number in decoded)
+    assert decoded == [Decimal("9007199254740993"), Decimal("1e-400"), Decimal("0.1")]
+    assert strict_json_loads(payload) == [9007199254740993, 0.0, 0.1]
