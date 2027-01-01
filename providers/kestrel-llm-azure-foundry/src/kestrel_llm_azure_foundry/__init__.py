@@ -27,6 +27,7 @@ from kestrel_llm_openai_compat import (
     reject_tools_in_text_stream,
     stream_text_only,
     stream_with_tool_calls,
+    strict_json_loads,
     strict_json_schema,
     to_llm_response,
 )
@@ -242,8 +243,10 @@ def _validate_typed_response(
     if result.content is None:
         raise LLMProtocolError("Azure Foundry returned no content for a typed response.")
     try:
-        Draft202012Validator(response_schema).validate(json.loads(result.content))
-        response_format.model_validate_json(result.content, strict=True)
+        decoded = strict_json_loads(result.content)
+        Draft202012Validator(response_schema).validate(decoded)
+        # Preserve Pydantic's strict JSON-mode conversions on the checked value.
+        response_format.model_validate_json(json.dumps(decoded, allow_nan=False), strict=True)
     except (SchemaValidationError, ValueError, RecursionError):
         raise LLMProtocolError("Azure Foundry returned an invalid typed response.") from None
 

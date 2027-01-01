@@ -195,20 +195,28 @@ def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result = {}
     for key, value in pairs:
         if key in result:
-            raise ValueError("Duplicate tool argument key.")
+            raise ValueError("Duplicate JSON object key.")
         result[key] = value
     return result
 
 
 def _reject_json_constant(_value: str) -> Any:
-    raise ValueError("Non-JSON tool argument constant.")
+    raise ValueError("Non-JSON numeric constant.")
 
 
 def _finite_json_float(value: str) -> float:
     parsed = float(value)
     if not math.isfinite(parsed):
-        raise ValueError("Non-finite tool argument number.")
+        raise ValueError("Non-finite JSON number.")
     return parsed
+
+
+def strict_json_loads(text: str) -> Any:
+    """Decode JSON with unique object keys and finite numbers."""
+    return json.loads(
+        text, object_pairs_hook=_unique_json_object, parse_constant=_reject_json_constant,
+        parse_float=_finite_json_float,
+    )
 
 
 def _tool_call(call_id: Any, name: Any, arguments: Any, *, strict: bool = False) -> ToolCall:
@@ -220,13 +228,7 @@ def _tool_call(call_id: Any, name: Any, arguments: Any, *, strict: bool = False)
     if type(arguments) is not str:
         raise LLMProtocolError("OpenAI tool arguments must be a JSON object string.")
     try:
-        if strict:
-            parsed = json.loads(
-                arguments, object_pairs_hook=_unique_json_object, parse_constant=_reject_json_constant,
-                parse_float=_finite_json_float,
-            )
-        else:
-            parsed = json.loads(arguments)
+        parsed = strict_json_loads(arguments) if strict else json.loads(arguments)
     except (ValueError, RecursionError) as error:
         raise LLMProtocolError("OpenAI tool arguments must contain valid JSON.") from error
     if not isinstance(parsed, dict):

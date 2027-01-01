@@ -1037,3 +1037,77 @@ async def test_foundry_typed_streaming_contract_feature_requires_both_capabiliti
         assert not wire.requests
     finally:
         await info.client.close()
+
+
+@pytest.mark.parametrize("method", ["get_response", "get_streaming_response", "get_streaming_response_with_tools"])
+@pytest.mark.parametrize("payload", [
+    '{"value":NaN,"nested":{"count":1}}',
+    '{"value":Infinity,"nested":{"count":1}}',
+    '{"value":-Infinity,"nested":{"count":1}}',
+    '{"value":1e309,"nested":{"count":1}}',
+    '{"value":-1e309,"nested":{"count":1}}',
+    '{"value":0,"value":1,"nested":{"count":1}}',
+    '{"value":0,"nested":{"count":1,"count":2}}',
+])
+async def test_foundry_typed_replies_enforce_strict_json(route, wire, method, payload):
+    class Count(BaseModel):
+        count: int
+
+    class NumericAnswer(BaseModel):
+        value: float
+        nested: Count
+
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key",
+        "capabilities": {"streaming": True, "structured_output": "json_schema"},
+    })
+    wire.reply["choices"][0]["message"]["content"] = payload
+    wire.frames = [chunk({"content": payload}), chunk({}, reason="stop")]
+    try:
+        events = []
+        with pytest.raises(LLMProtocolError, match="invalid typed response"):
+            result = getattr(info.adapter, method)(
+                info.client, info.model, MESSAGES, response_format=NumericAnswer,
+            )
+            if method == "get_response":
+                await result
+            else:
+                async for event in result:
+                    events.append(event)
+        assert not any(isinstance(event, LLMResponse) for event in events)
+    finally:
+        await info.client.close()
+
+
+async def test_foundry_keeps_pydantic_json_mode_after_strict_decoding(route, wire):
+    from enum import Enum
+
+    from pydantic import field_validator
+
+    class Status(str, Enum):
+        READY = "ready"
+        FAILED = "failed"
+
+    class EnumAnswer(BaseModel):
+        status: Status
+
+        @field_validator("status")
+        @classmethod
+        def expect_ready(cls, status: Status) -> Status:
+            if status is not Status.READY:
+                raise ValueError("Expected ready status.")
+            return status
+
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key", "capabilities": {"structured_output": "json_schema"},
+    })
+    message = wire.reply["choices"][0]["message"]
+    try:
+        message["content"] = ' {"status": "ready"} '
+        reply = await info.adapter.get_response(info.client, info.model, MESSAGES, response_format=EnumAnswer)
+        assert reply.content == message["content"]
+        message["content"] = '{"status": "failed"}'
+        with pytest.raises(LLMProtocolError, match="invalid typed response"):
+            await info.adapter.get_response(info.client, info.model, MESSAGES, response_format=EnumAnswer)
+    finally:
+        await info.client.close()
