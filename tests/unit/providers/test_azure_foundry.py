@@ -1,5 +1,6 @@
 """Verify Azure Foundry auth and Chat Completions on the real SDK request path."""
 
+import ipaddress
 import json
 import socket
 import time
@@ -50,10 +51,25 @@ def block_real_foundry_network(monkeypatch):
     def block_socket(*args, **kwargs):
         pytest.fail("Foundry unit test blocked a real socket or DNS operation.")
 
+    def loopback_only(operation):
+        def guarded(sock, *args):
+            address = args[-1]
+            if sock.family in (socket.AF_INET, socket.AF_INET6) and isinstance(address, tuple):
+                try:
+                    host = ipaddress.ip_address(address[0])
+                except ValueError:
+                    pass
+                else:
+                    if host.is_loopback:
+                        return operation(sock, *args)
+            block_socket()
+
+        return guarded
+
     for method in ("getaddrinfo", "gethostbyname", "gethostbyname_ex"):
         monkeypatch.setattr(socket, method, block_socket)
     for method in ("connect", "connect_ex", "sendto"):
-        monkeypatch.setattr(socket.socket, method, block_socket)
+        monkeypatch.setattr(socket.socket, method, loopback_only(getattr(socket.socket, method)))
 
 
 @pytest.mark.parametrize("client_library", [httpx, httpx2], ids=["httpx", "httpx2"])
@@ -1653,3 +1669,30 @@ async def test_foundry_default_chain_never_builds_or_calls_managed_identity(rout
         assert not wire.requests
     finally:
         await info.client.close()
+
+
+def test_foundry_network_guard_permits_socketpair_fallback():
+    if hasattr(socket, "_fallback_socketpair"):
+        reader, writer = socket._fallback_socketpair()
+        with reader, writer:
+            writer.sendall(b"x")
+            assert reader.recv(1) == b"x"
+    else:
+        with socket.socket() as listener, socket.socket() as writer:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            writer.settimeout(1)
+            writer.connect(listener.getsockname())
+            reader, _ = listener.accept()
+            with reader:
+                reader.settimeout(1)
+                writer.sendall(b"x")
+                assert reader.recv(1) == b"x"
+
+
+def test_foundry_network_guard_blocks_nonloopback_connect_and_dns():
+    with socket.socket() as sock:
+        with pytest.raises(pytest.fail.Exception, match="blocked a real socket"):
+            sock.connect(("192.0.2.1", 443))
+    with pytest.raises(pytest.fail.Exception, match="DNS operation"):
+        socket.getaddrinfo(f"{TEST_RESOURCE}.openai.azure.com", 443)
