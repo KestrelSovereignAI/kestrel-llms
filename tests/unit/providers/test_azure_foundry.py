@@ -88,7 +88,7 @@ def wire(monkeypatch):
 async def test_deployment_contract(route, wire, deployment_type):
     info = foundry.AzureFoundryAdapter.create_provider({
         **route, "deployment_type": deployment_type, "api_key": "explicit-key",
-        "capabilities": {"streaming": True, "vision": True},
+        "capabilities": {"streaming": True},
     })
     try:
         assert (info.name, info.vendor, info.route) == ("azure_foundry:api", "azure_foundry", "api")
@@ -99,14 +99,12 @@ async def test_deployment_contract(route, wire, deployment_type):
         assert info.adapter.deployment_type == deployment_type
         assert info.capabilities == info.adapter.provider_capabilities()
         assert info.capabilities == ProviderCapabilities(
-            supports_vision=True,
-            vision_input_mode="openai_image_url",
             supports_streaming=True,
             notes=(f"Azure Foundry deployment type: {deployment_type}",),
         )
         [model] = await info.adapter.list_models(info.client)
         assert model.id == info.model and model.provider == info.vendor
-        assert model.supports_streaming and model.supports_vision and not model.supports_tools
+        assert model.supports_streaming and not model.supports_vision and not model.supports_tools
         assert model.context_limit == route["context_window"]
         assert wire.requests == []
     finally:
@@ -1327,3 +1325,16 @@ async def test_foundry_terminal_completion_contract(
         })
     finally:
         await info.client.close()
+
+
+async def test_foundry_refuses_vision_without_attachment_support(route, wire):
+    info = None
+    try:
+        with pytest.raises(ValueError, match="vision.*image attachments"):
+            info = foundry.AzureFoundryAdapter.create_provider({
+                **route, "api_key": "explicit-key", "capabilities": {"vision": True},
+            })
+        assert not wire.requests
+    finally:
+        if info is not None:
+            await info.client.close()

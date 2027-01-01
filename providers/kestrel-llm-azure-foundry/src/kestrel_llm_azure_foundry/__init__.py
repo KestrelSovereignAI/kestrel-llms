@@ -42,7 +42,6 @@ from kestrel_sdk.llm import (
     StructuredOutputMode,
     ToolCallStarted,
     ToolStreamingMode,
-    VisionInputMode,
 )
 
 _DEFAULT_ENTRA_AUDIENCE = "https://cognitiveservices.azure.com/.default"
@@ -212,12 +211,14 @@ def _deployment_capabilities(
         for name, value in declared.items()
     ):
         raise ValueError("Azure Foundry capabilities require supported names and boolean flags.")
+    if declared.get("vision"):
+        raise ValueError("Azure Foundry vision requires support for image attachments. Set vision=false.")
     mode = declared.get("structured_output", "none")
     if mode not in _STRUCTURED_MODES:
         raise ValueError("Azure Foundry structured_output must be none, json_object, or json_schema.")
     structured = StructuredOutputMode(mode)
-    tools, streaming, streaming_tools, vision, reasoning = (
-        declared.get(name, False) for name in _BOOLEAN_CAPABILITIES
+    tools, streaming, streaming_tools, reasoning = (
+        declared.get(name, False) for name in ("tools", "streaming", "streaming_tools", "reasoning_control")
     )
     if streaming_tools and not (tools and streaming):
         raise ValueError("Azure Foundry streaming_tools requires both tools and streaming.")
@@ -229,12 +230,10 @@ def _deployment_capabilities(
     return ProviderCapabilities(
         supports_tools=tools,
         supports_streaming=streaming,
-        supports_vision=vision,
         supports_structured_output=structured == StructuredOutputMode.JSON_SCHEMA,
         supports_reasoning_control=reasoning,
         structured_output_mode=structured,
         tool_streaming_mode=tool_streaming_mode,
-        vision_input_mode=VisionInputMode.OPENAI_IMAGE_URL if vision else VisionInputMode.NONE,
         reasoning_control_mode=ReasoningControlMode.EFFORT if reasoning else ReasoningControlMode.NONE,
         notes=(f"Azure Foundry deployment type: {deployment_type}",),
     )
@@ -402,7 +401,6 @@ class AzureFoundryAdapter(LLMAdapter):
             display_name=self.model,
             supports_tools=self._capabilities.supports_tools,
             supports_streaming=self._capabilities.supports_streaming,
-            supports_vision=self._capabilities.supports_vision,
             context_limit=self.context_window,
         )]
 
@@ -438,7 +436,7 @@ class AzureFoundryAdapter(LLMAdapter):
             raise ValueError("JSON Schema structured output is disabled for this Azure Foundry deployment.")
         if format == "json" and caps.structured_output_mode == StructuredOutputMode.NONE:
             raise ValueError("JSON object structured output is disabled for this Azure Foundry deployment.")
-        if not caps.supports_vision and any(
+        if any(
             part.get("type") == "image_url"
             for msg in messages
             if isinstance(msg.get("content"), list)

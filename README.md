@@ -78,9 +78,11 @@ Use the underlying model ID in `deployment_model`. The adapter reports
 (`openai.azure.com` and `services.ai.azure.com`) use the `/openai/v1/` path.
 [Microsoft v1 API model support](https://learn.microsoft.com/en-us/azure/foundry/openai/api-version-lifecycle#model-support)
 
-Entra ID is the default. The adapter uses managed identity on Azure Container
-Apps and the Azure Identity default credential chain elsewhere.
-`managed_identity_client_id` explicitly selects a user-assigned identity.
+Entra ID is the default. On Azure Container Apps, `ManagedIdentityCredential`
+uses the system-assigned identity by default. A user-assigned identity requires
+`managed_identity_client_id` in the route configuration. This selection is
+independent of `AZURE_CLIENT_ID`. Elsewhere the adapter defaults to the Azure
+Identity credential chain.
 The `entra_audience` route setting defaults to
 `https://cognitiveservices.azure.com/.default`. Set it to
 `https://ai.azure.com/.default` for deployments that require the audience in
@@ -97,8 +99,9 @@ configured `context_window` as the SDK model's `context_limit`.
 [Microsoft deployment types](https://learn.microsoft.com/en-us/azure/foundry/foundry-models/concepts/deployment-types)
 
 Enable capabilities only after verifying them on the deployment. Boolean
-flags `tools`, `streaming`, `streaming_tools`, `vision`, and
-`reasoning_control` default to false. With tools and streaming enabled,
+flags `tools`, `streaming`, `streaming_tools`, and `reasoning_control` default
+to false. Image attachments are unavailable on this route. Configuring
+`vision = true` raises an error at route creation. With tools and streaming enabled,
 leaving `streaming_tools` disabled sends tool turns as non-streaming requests.
 Choose `none` (default), `json_object`,
 or `json_schema` for `structured_output`. JSON-object mode supports legacy
