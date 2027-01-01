@@ -180,9 +180,9 @@ async def test_api_key_is_used_only_when_explicit(route, wire, monkeypatch, expl
         await info.client.close()
 
 
-@pytest.mark.parametrize("in_container_app", [False, True])
+@pytest.mark.parametrize("entra_credential", ["default_chain", "managed_identity"])
 @pytest.mark.parametrize("elapsed", [950, 1001], ids=["before-expiry", "after-expiry"])
-async def test_entra_token_is_reused_then_refreshed(route, wire, monkeypatch, in_container_app, elapsed):
+async def test_entra_token_is_reused_then_refreshed(route, wire, monkeypatch, entra_credential, elapsed):
     now = int(time.time())
     clock = SimpleNamespace(time=lambda: now)
     monkeypatch.setattr(_authentication, "time", clock)
@@ -197,10 +197,7 @@ async def test_entra_token_is_reused_then_refreshed(route, wire, monkeypatch, in
     managed = Mock(return_value=credential)
     monkeypatch.setattr(foundry, "DefaultAzureCredential", default)
     monkeypatch.setattr(foundry, "ManagedIdentityCredential", managed)
-    if in_container_app:
-        monkeypatch.setenv("CONTAINER_APP_NAME", "owned-container")
-    monkeypatch.setenv("IDENTITY_ENDPOINT", "unused-test-endpoint")
-    info = foundry.AzureFoundryAdapter.create_provider(route)
+    info = foundry.AzureFoundryAdapter.create_provider({**route, "entra_credential": entra_credential})
     try:
         credential.get_token.assert_not_awaited()
         await info.adapter.get_response(info.client, info.model, [])
@@ -211,7 +208,7 @@ async def test_entra_token_is_reused_then_refreshed(route, wire, monkeypatch, in
             "Bearer before-refresh", "Bearer before-refresh", "Bearer after-refresh",
         ]
         assert credential.get_token.await_args_list == [call("https://cognitiveservices.azure.com/.default")] * 2
-        if in_container_app:
+        if entra_credential == "managed_identity":
             managed.assert_called_once_with(client_id=None)
             default.assert_not_called()
         else:
@@ -225,7 +222,9 @@ async def test_entra_token_is_reused_then_refreshed(route, wire, monkeypatch, in
 async def test_user_assigned_identity_is_selected_explicitly(route, wire, monkeypatch):
     managed = Mock(return_value=SimpleNamespace(close=AsyncMock()))
     monkeypatch.setattr(foundry, "ManagedIdentityCredential", managed)
-    info = foundry.AzureFoundryAdapter.create_provider({**route, "managed_identity_client_id": "owned-id"})
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "entra_credential": "managed_identity", "managed_identity_client_id": "owned-id",
+    })
     try:
         managed.assert_called_once_with(client_id="owned-id")
     finally:
@@ -241,7 +240,9 @@ async def test_missing_entra_credential_refuses_call_before_http(route, wire, mo
         close=AsyncMock(),
     )
     monkeypatch.setattr(foundry, "DefaultAzureCredential", lambda: credential)
-    info = foundry.AzureFoundryAdapter.create_provider({**route, "capabilities": {"streaming": True}})
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "entra_credential": "default_chain", "capabilities": {"streaming": True},
+    })
     try:
         operation_result = getattr(info.adapter, operation)(info.client, info.model, MESSAGES)
         with pytest.raises(ClientAuthenticationError, match="could not acquire a Microsoft Entra token"):
@@ -267,13 +268,12 @@ async def test_entra_failure_never_falls_back_to_ambient_keys(route, wire, monke
         get_token.return_value = AccessToken("", int(time.time()) + 1000)
     else:
         wire.status = 401
-    monkeypatch.setenv("CONTAINER_APP_NAME", "owned-container")
     default = Mock(side_effect=AssertionError("Managed identity switched credentials"))
     monkeypatch.setattr(foundry, "DefaultAzureCredential", default)
     monkeypatch.setattr(
         foundry, "ManagedIdentityCredential", lambda **_: SimpleNamespace(get_token=get_token, close=AsyncMock()),
     )
-    info = foundry.AzureFoundryAdapter.create_provider(route)
+    info = foundry.AzureFoundryAdapter.create_provider({**route, "entra_credential": "managed_identity"})
     try:
         if failure == "http-401":
             with pytest.raises(foundry.openai.AuthenticationError):
@@ -312,7 +312,7 @@ async def test_entra_failure_never_falls_back_to_ambient_keys(route, wire, monke
     ({"api_key_env": "not-a-variable"}, "name an environment variable"),
     ({"api_key_env": "OWNED_MISSING_FOUNDRY_KEY"}, "requires a key"),
     ({"api_key": "explicit-key", "api_key_env": "OWNED_MISSING_FOUNDRY_KEY"}, "only one"),
-    ({"api_key": "explicit-key", "managed_identity_client_id": "id"}, "either"),
+    ({"api_key": "explicit-key", "managed_identity_client_id": "id"}, "requires entra_credential"),
     ({"managed_identity_client_id": ""}, "non-empty client ID"),
 ])
 def test_invalid_config_is_rejected_before_client_creation(route, monkeypatch, overrides, error):
@@ -608,6 +608,7 @@ async def test_foundry_auth_ignores_ambient_openai_headers(route, wire, monkeypa
     expected = "Bearer explicit-key"
     if entra:
         config.pop("api_key")
+        config["entra_credential"] = "default_chain"
         expected = "Bearer entra-test"
         credential = SimpleNamespace(
             get_token=AsyncMock(return_value=AccessToken("entra-test", int(time.time()) + 1000)),
@@ -638,7 +639,10 @@ async def test_entra_route_audience_is_used_without_retry(route, wire, monkeypat
         get_token=AsyncMock(return_value=AccessToken("entra-test", int(time.time()) + 1000)),
         close=AsyncMock(),
     )
-    config = {**route, "entra_audience": audience}
+    config = {
+        **route, "entra_audience": audience,
+        "entra_credential": "managed_identity" if managed else "default_chain",
+    }
     if managed:
         config["managed_identity_client_id"] = "test-client"
         monkeypatch.setattr(foundry, "ManagedIdentityCredential", lambda **_: credential)
@@ -905,7 +909,7 @@ async def test_foundry_never_sends_ambient_openai_headers_or_url(route, wire, mo
     monkeypatch.setenv("OPENAI_API_KEY", "fake-other-key")
     monkeypatch.setenv("OPENAI_ADMIN_KEY", "fake-admin-key")
     monkeypatch.setenv("OPENAI_BASE_URL", "https://ambient.example.invalid/v1")
-    config = route if entra else {**route, "api_key": "explicit-key"}
+    config = {**route, **({"entra_credential": "default_chain"} if entra else {"api_key": "explicit-key"})}
     expected = "Bearer entra-test" if entra else "Bearer explicit-key"
     credential = SimpleNamespace(
         get_token=AsyncMock(return_value=AccessToken("entra-test", int(time.time()) + 1000)),
@@ -1475,3 +1479,58 @@ def test_strict_json_precision_mode_retains_numeric_tokens():
     assert all(type(number) is Decimal for number in decoded)
     assert decoded == [Decimal("9007199254740993"), Decimal("1e-400"), Decimal("0.1")]
     assert strict_json_loads(payload) == [9007199254740993, 0.0, 0.1]
+
+
+@pytest.mark.parametrize("container_app", [False, True], ids=["ordinary-host", "container-app"])
+@pytest.mark.parametrize("choice", ["managed_identity", "default_chain", "api_key", "api_key_env"])
+async def test_foundry_uses_only_the_configured_credential(route, wire, monkeypatch, container_app, choice):
+    if container_app:
+        monkeypatch.setenv("CONTAINER_APP_NAME", "unit-container")
+    managed = Mock(return_value=SimpleNamespace(close=AsyncMock()))
+    default = Mock(return_value=SimpleNamespace(close=AsyncMock()))
+    monkeypatch.setattr(foundry, "ManagedIdentityCredential", managed)
+    monkeypatch.setattr(foundry, "DefaultAzureCredential", default)
+    monkeypatch.setenv("FOUNDRY_UNIT_API_KEY", "fake-explicit-key")
+    settings = {
+        "managed_identity": {"entra_credential": "managed_identity"},
+        "default_chain": {"entra_credential": "default_chain"},
+        "api_key": {"api_key": "fake-explicit-key"},
+        "api_key_env": {"api_key_env": "FOUNDRY_UNIT_API_KEY"},
+    }
+    info = foundry.AzureFoundryAdapter.create_provider({**route, **settings[choice]})
+    try:
+        assert managed.call_count == (choice == "managed_identity")
+        assert default.call_count == (choice == "default_chain")
+        assert not wire.requests
+    finally:
+        await info.client.close()
+
+
+@pytest.mark.parametrize(("settings", "message"), [
+    ({}, "managed_identity.*default_chain.*api_key.*api_key_env"),
+    ({"entra_credential": None}, "entra_credential.*managed_identity.*default_chain"),
+    ({"entra_credential": "auto"}, "entra_credential.*managed_identity.*default_chain"),
+    ({"entra_credential": "managed_identity", "api_key": "fake-key"}, "either.*entra_credential"),
+    ({"entra_credential": "default_chain", "api_key_env": "FOUNDRY_UNIT_API_KEY"}, "either.*entra_credential"),
+    ({"managed_identity_client_id": "unit-identity"}, "managed_identity_client_id.*requires.*managed_identity"),
+    ({"entra_credential": "default_chain", "managed_identity_client_id": "unit-identity"},
+     "managed_identity_client_id.*requires.*managed_identity"),
+    ({"api_key": "fake-key", "managed_identity_client_id": "unit-identity"},
+     "managed_identity_client_id.*requires.*managed_identity"),
+])
+async def test_foundry_rejects_implicit_or_conflicting_credentials_at_load(route, wire, monkeypatch, settings, message):
+    monkeypatch.setenv("FOUNDRY_UNIT_API_KEY", "fake-explicit-key")
+    managed = Mock(return_value=SimpleNamespace(close=AsyncMock()))
+    default = Mock(return_value=SimpleNamespace(close=AsyncMock()))
+    monkeypatch.setattr(foundry, "ManagedIdentityCredential", managed)
+    monkeypatch.setattr(foundry, "DefaultAzureCredential", default)
+    info = None
+    try:
+        with pytest.raises(ValueError, match=message):
+            info = foundry.AzureFoundryAdapter.create_provider({**route, **settings})
+        managed.assert_not_called()
+        default.assert_not_called()
+        assert not wire.requests
+    finally:
+        if info is not None:
+            await info.client.close()

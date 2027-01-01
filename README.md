@@ -63,6 +63,7 @@ model = "chat-deployment"
 deployment_model = "gpt-5-mini"
 deployment_type = "Standard"
 context_window = 128000 # Replace with the deployed model's context limit.
+entra_credential = "managed_identity"
 
 [llm.vendors.azure_foundry.routes.api.capabilities]
 tools = true
@@ -78,18 +79,19 @@ Use the underlying model ID in `deployment_model`. The adapter reports
 (`openai.azure.com` and `services.ai.azure.com`) use the `/openai/v1/` path.
 [Microsoft v1 API model support](https://learn.microsoft.com/en-us/azure/foundry/openai/api-version-lifecycle#model-support)
 
-Entra ID is the default. On Azure Container Apps, `ManagedIdentityCredential`
-uses the system-assigned identity by default. A user-assigned identity requires
-`managed_identity_client_id` in the route configuration. This selection is
-independent of `AZURE_CLIENT_ID`. Elsewhere the adapter defaults to the Azure
-Identity credential chain.
+Select authentication in the route configuration. Set
+`entra_credential = "managed_identity"` to use `ManagedIdentityCredential`.
+On Azure Container Apps, this uses the system-assigned identity by default.
+A user-assigned identity requires `managed_identity_client_id`.
+Set `entra_credential = "default_chain"` to opt into `DefaultAzureCredential`,
+which can use the process's environment or developer login.
 The `entra_audience` route setting defaults to
 `https://cognitiveservices.azure.com/.default`. Set it to
 `https://ai.azure.com/.default` for deployments that require the audience in
 Microsoft's current Foundry v1 examples. Each route requests tokens for its
-configured audience. To select API-key mode, configure
-`api_key_env` with the secret's environment variable name or pass `api_key`
-through the provider configuration.
+configured audience. For API-key mode, omit `entra_credential` and set either
+`api_key_env` with the secret's environment variable name or `api_key` through
+the provider configuration.
 [Microsoft v1 authentication examples](https://learn.microsoft.com/en-us/azure/foundry/openai/api-version-lifecycle)
 
 Record the deployment SKU as `Standard` for processing within the Azure

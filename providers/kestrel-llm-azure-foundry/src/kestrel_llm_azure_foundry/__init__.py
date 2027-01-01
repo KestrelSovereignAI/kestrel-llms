@@ -377,15 +377,29 @@ class AzureFoundryAdapter(LLMAdapter):
                 "Azure Foundry entra_audience must be https://cognitiveservices.azure.com/.default "
                 "or https://ai.azure.com/.default."
             )
+        entra_credential = config.get("entra_credential")
+        if "entra_credential" in config:
+            if "api_key" in config or "api_key_env" in config:
+                raise ValueError("Configure either entra_credential or an API key for Azure Foundry.")
+            if entra_credential not in ("managed_identity", "default_chain"):
+                raise ValueError("Azure Foundry entra_credential must be managed_identity or default_chain.")
+
         credential = None
-        api_key = _get_api_key(config)
         client_id = config.get("managed_identity_client_id")
         if client_id is not None and (not isinstance(client_id, str) or not client_id.strip()):
             raise ValueError("Azure Foundry managed_identity_client_id must be a non-empty client ID.")
-        if api_key is not None and client_id is not None:
-            raise ValueError("Configure either an Azure Foundry API key or a managed identity client ID.")
-        if api_key is None:
-            if client_id or os.environ.get("CONTAINER_APP_NAME"):
+        if "managed_identity_client_id" in config and entra_credential != "managed_identity":
+            raise ValueError("Azure Foundry managed_identity_client_id requires entra_credential=managed_identity.")
+
+        if entra_credential is None:
+            api_key = _get_api_key(config)
+            if api_key is None:
+                raise ValueError(
+                    "Azure Foundry requires entra_credential=managed_identity, "
+                    "entra_credential=default_chain, or API key mode via api_key or api_key_env."
+                )
+        else:
+            if entra_credential == "managed_identity":
                 credential = ManagedIdentityCredential(client_id=client_id)
             else:
                 credential = DefaultAzureCredential()
