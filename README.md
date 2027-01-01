@@ -83,6 +83,8 @@ Select authentication in the route configuration. On Azure, use
 `entra_credential = "managed_identity"` to select `ManagedIdentityCredential`.
 On Azure Container Apps, this uses the system-assigned identity by default.
 A user-assigned identity requires `managed_identity_client_id`.
+When a federated token file is configured, this mode requires a platform
+identity endpoint.
 Managed-identity token requests bypass environment proxy settings. The model
 endpoint uses the host's proxy and CA settings.
 Set `entra_credential = "default_chain"` to opt into `DefaultAzureCredential`,

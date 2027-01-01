@@ -107,6 +107,7 @@ def route():
 def wire(monkeypatch):
     monkeypatch.delenv("CONTAINER_APP_NAME", raising=False)
     monkeypatch.delenv("IDENTITY_ENDPOINT", raising=False)
+    monkeypatch.delenv("AZURE_FEDERATED_TOKEN_FILE", raising=False)
     def unexpected_credential(*args, **kwargs):
         pytest.fail("Test did not install a fake credential")
 
@@ -1937,5 +1938,42 @@ async def test_foundry_accepts_plain_union_as_anyof(route, wire, streaming):
         assert schema["properties"]["payload"]["anyOf"] == [
             {"$ref": "#/$defs/TextPayload"}, {"$ref": "#/$defs/CountPayload"},
         ]
+    finally:
+        await info.client.close()
+
+
+@pytest.fixture
+def workload_identity_environment(monkeypatch, tmp_path):
+    for name in ("IDENTITY_ENDPOINT", "IDENTITY_HEADER", "IDENTITY_SERVER_THUMBPRINT", "MSI_ENDPOINT", "IMDS_ENDPOINT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AZURE_AUTHORITY_HOST", "https://login.microsoftonline.com")
+    monkeypatch.setenv("AZURE_TENANT_ID", "00000000-0000-4000-8000-000000000001")
+    monkeypatch.setenv("AZURE_CLIENT_ID", "00000000-0000-4000-8000-000000000002")
+    monkeypatch.setenv("AZURE_FEDERATED_TOKEN_FILE", str(tmp_path / "unused-fake-token"))
+
+
+async def test_foundry_managed_identity_rejects_workload_fallback_at_load(route, workload_identity_environment):
+    info = None
+    try:
+        with pytest.raises(ValueError, match="workload identity.*platform identity.*another"):
+            info = foundry.AzureFoundryAdapter.create_provider({**route, "entra_credential": "managed_identity"})
+    finally:
+        if info is not None:
+            await info.client.close()
+
+
+async def test_foundry_managed_identity_builds_container_apps_platform_credential(
+    route, workload_identity_environment, monkeypatch,
+):
+    from azure.identity.aio import ManagedIdentityCredential
+    from azure.identity.aio._credentials.app_service import AppServiceCredential
+
+    monkeypatch.setenv("IDENTITY_ENDPOINT", "http://127.0.0.1:12356/msi/token")
+    monkeypatch.setenv("IDENTITY_HEADER", "fake-platform-identity-header")
+    info = foundry.AzureFoundryAdapter.create_provider({**route, "entra_credential": "managed_identity"})
+    try:
+        credential = info.client._credential
+        assert isinstance(credential, ManagedIdentityCredential)
+        assert isinstance(credential._credential, AppServiceCredential)
     finally:
         await info.client.close()

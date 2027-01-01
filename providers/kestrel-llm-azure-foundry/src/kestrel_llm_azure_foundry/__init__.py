@@ -206,6 +206,22 @@ def _entra_token_provider(
     return token
 
 
+def _managed_identity_credential(client_id: str | None) -> ManagedIdentityCredential:
+    if os.environ.get("AZURE_FEDERATED_TOKEN_FILE") and not (
+        os.environ.get("IDENTITY_ENDPOINT") or os.environ.get("MSI_ENDPOINT")
+    ):
+        raise ValueError(
+            "Azure Foundry managed_identity found workload identity settings without a platform identity endpoint. "
+            "Use the platform identity or configure another credential mode."
+        )
+    return ManagedIdentityCredential(
+        client_id=client_id,
+        transport=AioHttpTransport(use_env_settings=False),
+        # Azure Identity 1.27.1 otherwise falls back to an ambient workload identity.
+        _exclude_workload_identity_credential=True,
+    )
+
+
 def _model_family(config: dict[str, Any]) -> str:
     deployed_model = config.get("deployment_model")
     if isinstance(deployed_model, str):
@@ -435,9 +451,7 @@ class AzureFoundryAdapter(LLMAdapter):
                 )
         else:
             if entra_credential == "managed_identity":
-                credential = ManagedIdentityCredential(
-                    client_id=client_id, transport=AioHttpTransport(use_env_settings=False),
-                )
+                credential = _managed_identity_credential(client_id)
             else:
                 credential = DefaultAzureCredential(exclude_managed_identity_credential=True)
             api_key = _entra_token_provider(credential, audience)
