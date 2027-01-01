@@ -79,14 +79,15 @@ Use the underlying model ID in `deployment_model`. The adapter reports
 (`openai.azure.com` and `services.ai.azure.com`) use the `/openai/v1/` path.
 [Microsoft v1 API model support](https://learn.microsoft.com/en-us/azure/foundry/openai/api-version-lifecycle#model-support)
 
-Select authentication in the route configuration. Set
-`entra_credential = "managed_identity"` to use `ManagedIdentityCredential`.
+Select authentication in the route configuration. On Azure, use
+`entra_credential = "managed_identity"` to select `ManagedIdentityCredential`.
 On Azure Container Apps, this uses the system-assigned identity by default.
 A user-assigned identity requires `managed_identity_client_id`.
 Managed-identity token requests bypass environment proxy settings. The model
 endpoint uses the host's proxy and CA settings.
 Set `entra_credential = "default_chain"` to opt into `DefaultAzureCredential`,
-which can use the process's environment or developer login.
+which can use the process's environment or developer login. The default chain
+excludes its managed-identity leg.
 The `entra_audience` route setting defaults to
 `https://cognitiveservices.azure.com/.default`. Set it to
 `https://ai.azure.com/.default` for deployments that require the audience in

@@ -213,7 +213,7 @@ async def test_entra_token_is_reused_then_refreshed(route, wire, monkeypatch, en
             assert managed.call_args.kwargs["client_id"] is None
             default.assert_not_called()
         else:
-            default.assert_called_once_with()
+            default.assert_called_once_with(exclude_managed_identity_credential=True)
             managed.assert_not_called()
     finally:
         await info.client.close()
@@ -241,7 +241,7 @@ async def test_missing_entra_credential_refuses_call_before_http(route, wire, mo
         get_token=AsyncMock(side_effect=CredentialUnavailableError("No Entra credential is available")),
         close=AsyncMock(),
     )
-    monkeypatch.setattr(foundry, "DefaultAzureCredential", lambda: credential)
+    monkeypatch.setattr(foundry, "DefaultAzureCredential", lambda **_: credential)
     info = foundry.AzureFoundryAdapter.create_provider({
         **route, "entra_credential": "default_chain", "capabilities": {"streaming": True},
     })
@@ -616,7 +616,7 @@ async def test_foundry_auth_ignores_ambient_openai_headers(route, wire, monkeypa
             get_token=AsyncMock(return_value=AccessToken("entra-test", int(time.time()) + 1000)),
             close=AsyncMock(),
         )
-        monkeypatch.setattr(foundry, "DefaultAzureCredential", lambda: credential)
+        monkeypatch.setattr(foundry, "DefaultAzureCredential", lambda **_: credential)
     info = foundry.AzureFoundryAdapter.create_provider(config)
     try:
         await info.adapter.get_response(info.client, info.model, MESSAGES)
@@ -649,7 +649,7 @@ async def test_entra_route_audience_is_used_without_retry(route, wire, monkeypat
         config["managed_identity_client_id"] = "test-client"
         monkeypatch.setattr(foundry, "ManagedIdentityCredential", lambda **_: credential)
     else:
-        monkeypatch.setattr(foundry, "DefaultAzureCredential", lambda: credential)
+        monkeypatch.setattr(foundry, "DefaultAzureCredential", lambda **_: credential)
     wire.status = 401
     info = foundry.AzureFoundryAdapter.create_provider(config)
     try:
@@ -917,7 +917,7 @@ async def test_foundry_never_sends_ambient_openai_headers_or_url(route, wire, mo
         get_token=AsyncMock(return_value=AccessToken("entra-test", int(time.time()) + 1000)),
         close=AsyncMock(),
     )
-    monkeypatch.setattr(foundry, "DefaultAzureCredential", lambda: credential)
+    monkeypatch.setattr(foundry, "DefaultAzureCredential", lambda **_: credential)
     info = foundry.AzureFoundryAdapter.create_provider(config)
     try:
         await info.adapter.get_response(info.client, info.model, MESSAGES)
@@ -1555,7 +1555,7 @@ async def test_foundry_all_completion_requests_stay_at_route_boundary(route, wir
             get_token=AsyncMock(return_value=AccessToken("route-test-token", int(time.time()) + 1000)),
             close=AsyncMock(),
         )
-        monkeypatch.setattr(foundry, "DefaultAzureCredential", lambda: credential)
+        monkeypatch.setattr(foundry, "DefaultAzureCredential", lambda **_: credential)
 
     info = foundry.AzureFoundryAdapter.create_provider({
         **route, **settings, "capabilities": {"streaming": True, "tools": True, "streaming_tools": True},
@@ -1621,5 +1621,35 @@ async def test_foundry_managed_identity_request_bypasses_ambient_proxies(route, 
         assert destination.query["client_id"] == "unit-user-assigned"
         assert carried_identity_header
         assert actual_proxy is None
+    finally:
+        await info.client.close()
+
+
+async def test_foundry_default_chain_never_builds_or_calls_managed_identity(route, wire, monkeypatch):
+    from azure.identity.aio._credentials import default as azure_default
+
+    monkeypatch.setenv("IDENTITY_ENDPOINT", "http://127.0.0.1:12356/msi/token")
+    monkeypatch.setenv("IDENTITY_HEADER", "fake-platform-identity-header")
+    monkeypatch.setenv("AZURE_TOKEN_CREDENTIALS", "prod")
+    unavailable = SimpleNamespace(
+        get_token=AsyncMock(side_effect=CredentialUnavailableError("No test credential available.")),
+        close=AsyncMock(),
+    )
+    managed = SimpleNamespace(
+        get_token=AsyncMock(return_value=AccessToken("fake-managed-token", int(time.time()) + 1000)),
+        close=AsyncMock(),
+    )
+    make_managed = Mock(return_value=managed)
+    monkeypatch.setattr(azure_default, "EnvironmentCredential", lambda **_: unavailable)
+    monkeypatch.setattr(azure_default, "WorkloadIdentityCredential", lambda **_: unavailable)
+    monkeypatch.setattr(azure_default, "ManagedIdentityCredential", make_managed)
+    monkeypatch.setattr(foundry, "DefaultAzureCredential", azure_default.DefaultAzureCredential)
+    info = foundry.AzureFoundryAdapter.create_provider({**route, "entra_credential": "default_chain"})
+    try:
+        with pytest.raises(ClientAuthenticationError, match="could not acquire a Microsoft Entra token"):
+            await info.adapter.get_response(info.client, info.model, MESSAGES)
+        make_managed.assert_not_called()
+        managed.get_token.assert_not_awaited()
+        assert not wire.requests
     finally:
         await info.client.close()

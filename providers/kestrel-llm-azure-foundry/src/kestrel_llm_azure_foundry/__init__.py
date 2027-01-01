@@ -405,7 +405,7 @@ class AzureFoundryAdapter(LLMAdapter):
                     client_id=client_id, transport=AioHttpTransport(use_env_settings=False),
                 )
             else:
-                credential = DefaultAzureCredential()
+                credential = DefaultAzureCredential(exclude_managed_identity_credential=True)
             api_key = _entra_token_provider(credential, audience)
 
         return ProviderInfo(
