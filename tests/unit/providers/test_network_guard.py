@@ -113,6 +113,17 @@ def test_network_guard_permits_loopback_sendto():
         assert reader.recv(1) == b"x"
 
 
+@pytest.mark.skipif(not hasattr(socket.socket, "sendmsg"), reason="requires socket.sendmsg")
+def test_network_guard_checks_sendmsg_destination():
+    with socket.socket(type=socket.SOCK_DGRAM) as reader, socket.socket(type=socket.SOCK_DGRAM) as writer:
+        reader.bind(("127.0.0.1", 0))
+        reader.settimeout(1)
+        with blocked("socket.sendmsg", TEST_NET_ADDRESS):
+            writer.sendmsg([b"x"], [], 0, (TEST_NET_ADDRESS, 443))
+        assert writer.sendmsg([b"x"], [], 0, reader.getsockname()) == 1
+        assert reader.recv(1) == b"x"
+
+
 @pytest.mark.skipif(sys.platform == "win32" or not hasattr(socket, "AF_UNIX"), reason="requires Unix sockets")
 def test_network_guard_permits_unix_sockets(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)

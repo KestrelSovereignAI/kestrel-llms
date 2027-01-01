@@ -70,21 +70,35 @@ def block_external_network(monkeypatch, request):
         name, address = resolve_ipv4(host, "socket.gethostbyname_ex")
         return name, [], [address]
 
+    def check_destination(sock, method, address):
+        if sock.family in (socket.AF_INET, socket.AF_INET6):
+            if not isinstance(address, tuple) or not address:
+                blocked(f"socket.{method}", address)
+            loopback_host(address[0], f"socket.{method}")
+
     def guard_socket_operation(method):
         operation = getattr(socket.socket, method)
 
         def guarded(sock, *args):
-            if args and sock.family in (socket.AF_INET, socket.AF_INET6):
-                address = args[-1]
-                if not isinstance(address, tuple) or not address:
-                    blocked(f"socket.{method}", address)
-                loopback_host(address[0], f"socket.{method}")
+            if args:
+                check_destination(sock, method, args[-1])
             return operation(sock, *args)
 
         return guarded
 
     for method in ("connect", "connect_ex", "sendto"):
         monkeypatch.setattr(socket.socket, method, guard_socket_operation(method))
+
+    if hasattr(socket.socket, "sendmsg"):
+        native_sendmsg = socket.socket.sendmsg
+
+        def sendmsg(sock, buffers, ancdata=(), flags=0, address=None, /):
+            if address is not None:
+                check_destination(sock, "sendmsg", address)
+            return native_sendmsg(sock, buffers, ancdata, flags, address)
+
+        monkeypatch.setattr(socket.socket, "sendmsg", sendmsg)
+
     monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
     monkeypatch.setattr(socket, "gethostbyname", gethostbyname)
     monkeypatch.setattr(socket, "gethostbyname_ex", gethostbyname_ex)
