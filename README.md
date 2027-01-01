@@ -16,6 +16,7 @@ live here as installable plugins that register through the
 | `kestrel-llm-kimi` | `kimi:api` | Cloud, OpenAI-compatible Moonshot/Kimi | First wave |
 | `kestrel-llm-vertex` | `vertex_ai:api` | Google Gen AI SDK | Available |
 | `kestrel-llm-bedrock` | `bedrock:api` | AWS Bedrock Converse | Available |
+| `kestrel-llm-azure-foundry` | `azure_foundry:api` | Azure AI Foundry Chat Completions v1 | Pending release |
 | `kestrel-llm-openai-compat` | n/a | Shared OpenAI-compatible adapter helpers | Internal helper |
 | `kestrel-llms` | n/a | Meta-package with install extras | First wave, cloud providers only |
 
@@ -48,6 +49,60 @@ pip install "kestrel-llms[deepseek,xai,kimi]"
 pip install "kestrel-llms[cloud]"
 pip install "kestrel-llms[all]"
 ```
+
+## Azure AI Foundry
+
+Install `kestrel-llm-azure-foundry` or `kestrel-llms[azure-foundry]`. Configure
+one deployment per adapter using the fields below. The `model` value is the
+deployment alias sent to Azure and selected by the caller.
+
+```toml
+[llm.vendors.azure_foundry.routes.api]
+base_url = "https://your-resource.openai.azure.com/openai/v1/"
+model = "chat-deployment"
+deployment_model = "gpt-5-mini"
+deployment_type = "Standard"
+context_window = 128000 # Replace with the deployed model's context limit.
+
+[llm.vendors.azure_foundry.routes.api.capabilities]
+tools = true
+streaming = true
+streaming_tools = true
+structured_output = "json_schema"
+```
+
+Use the underlying model ID in `deployment_model`. The adapter reports
+`gpt` for `gpt-*` models and `deepseek` for `DeepSeek-V4-Flash` and
+`DeepSeek-V4-Pro` through the SDK's `substrate_type()` hook. The route is
+`azure_foundry:api` for both families. Both resource endpoint host formats
+(`openai.azure.com` and `services.ai.azure.com`) use the `/openai/v1/` path.
+[Microsoft v1 API model support](https://learn.microsoft.com/en-us/azure/foundry/openai/api-version-lifecycle#model-support)
+
+Entra ID is the default. The adapter uses managed identity on Azure Container
+Apps and the Azure Identity default credential chain elsewhere.
+`managed_identity_client_id` explicitly selects a user-assigned identity.
+The adapter obtains and refreshes a token for
+`https://cognitiveservices.azure.com/.default`. Microsoft’s current Foundry v1
+examples use `https://ai.azure.com/.default`. Confirm the required audience on
+the deployment before enabling the route. To select API-key mode, configure
+`api_key_env` with the secret's environment variable name or pass `api_key`
+through the provider configuration.
+[Microsoft v1 authentication examples](https://learn.microsoft.com/en-us/azure/foundry/openai/api-version-lifecycle)
+
+Record the deployment SKU as `Standard` for processing within the Azure
+geography, `DataZoneStandard` for processing within its data zone, or
+`GlobalStandard` for processing across Azure regions. Discovery exposes the
+configured `context_window` as the SDK model's `context_limit`.
+[Microsoft deployment types](https://learn.microsoft.com/en-us/azure/foundry/foundry-models/concepts/deployment-types)
+
+Enable capabilities only after verifying them on the deployment. Boolean
+flags `tools`, `streaming`, `streaming_tools`, `vision`, and
+`reasoning_control` default to false. Choose `none` (default), `json_object`,
+or `json_schema` for `structured_output`. The adapter sends `store: false`
+on every Chat Completions request. It keeps separate `reasoning_content`
+in the raw response and drops inline DeepSeek `<think>` blocks from
+message content and visible stream chunks.
+[Microsoft DeepSeek tutorial](https://learn.microsoft.com/en-us/azure/foundry/foundry-models/tutorials/get-started-deepseek-r1)
 
 ## Completion contract in 0.2
 
@@ -119,6 +174,7 @@ kestrel-llm-xai
 kestrel-llm-kimi
 kestrel-llm-vertex
 kestrel-llm-bedrock
+kestrel-llm-azure-foundry
 kestrel-llms
 ```
 

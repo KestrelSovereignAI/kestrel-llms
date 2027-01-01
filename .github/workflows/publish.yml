@@ -15,7 +15,8 @@ name: Publish to PyPI
 #   4. kestrel-llm-kimi
 #   5. kestrel-llm-vertex
 #   6. kestrel-llm-bedrock
-#   7. kestrel-llms
+#   7. kestrel-llm-azure-foundry
+#   8. kestrel-llms
 
 on:
   workflow_dispatch:
@@ -31,6 +32,7 @@ on:
           - kestrel-llm-kimi
           - kestrel-llm-vertex
           - kestrel-llm-bedrock
+          - kestrel-llm-azure-foundry
           - kestrel-llms
       ref:
         description: "Git ref to publish"

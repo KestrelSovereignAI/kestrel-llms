@@ -32,6 +32,7 @@ on:
           - kestrel-llm-kimi
           - kestrel-llm-vertex
           - kestrel-llm-bedrock
+          - kestrel-llm-azure-foundry
           - kestrel-llms
 
 permissions:
@@ -65,11 +66,11 @@ jobs:
         shell: bash
         run: scripts/llm_provider_packages.sh verify
 
-      - name: Install the optional aiohttp transport alongside HTTPX
-        run: uv pip install "aiohttp>=3.14,<4"
+      - name: Remove the Azure provider and its aiohttp transport
+        run: uv pip uninstall kestrel-llm-azure-foundry aiohttp
 
-      - name: Verify native clients with aiohttp present
-        run: uv run --locked --no-sync --group test pytest tests/unit/providers/test_backend_completion_streams.py tests/unit/providers/test_native_stream_ownership.py tests/unit/providers/test_llm_provider_plugins.py
+      - name: Verify other native clients without aiohttp
+        run: uv run --locked --no-sync --group test pytest tests/unit/providers/test_backend_completion_streams.py tests/unit/providers/test_native_stream_ownership.py tests/unit/providers/test_llm_provider_plugins.py -k "not azure_foundry"
 
   build:
     name: Build selected package
