@@ -549,14 +549,16 @@ class AzureFoundryAdapter(LLMAdapter):
         tools: list[dict[str, Any]] | None,
         response_format: type[BaseModel] | None,
         kwargs: dict[str, Any],
+        *,
+        format: str | None,
     ) -> AsyncIterator[str | ToolCallStarted | LLMResponse]:
         options = self._request_options(
-            model, messages, tools, None, response_format, kwargs, streaming=True,
+            model, messages, tools, format, response_format, kwargs, streaming=True,
         )
         response_schema = strict_json_schema(response_format) if response_format is not None else None
         async with aclosing(stream_with_tool_calls(
             client, model, messages, tools, response_format, passthrough_keys=_PASSTHROUGH,
-            strict_tool_calls=True, response_schema=response_schema, capture_refusal=True,
+            request_format=format, strict_tool_calls=True, response_schema=response_schema, capture_refusal=True,
             **self._content_filters(), **options,
         )) as stream:
             async for item in stream:
@@ -577,10 +579,14 @@ class AzureFoundryAdapter(LLMAdapter):
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
         response_format: type[BaseModel] | None = None,
+        *,
+        format: str | None = None,
         **kwargs: Any,
     ) -> AsyncIterator[str | LLMResponse]:
         reject_tools_in_text_stream(tools)
-        async with aclosing(self._stream_completion(client, model, messages, None, response_format, kwargs)) as stream:
+        async with aclosing(self._stream_completion(
+            client, model, messages, None, response_format, kwargs, format=format,
+        )) as stream:
             async for item in stream:
                 yield cast(str | LLMResponse, item)
 
@@ -591,11 +597,13 @@ class AzureFoundryAdapter(LLMAdapter):
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
         response_format: type[BaseModel] | None = None,
+        *,
+        format: str | None = None,
         **kwargs: Any,
     ) -> AsyncIterator[str | ToolCallStarted | LLMResponse]:
         if tools and self._capabilities.tool_streaming_mode == ToolStreamingMode.NONSTREAM_FALLBACK:
             response = await self.get_response(
-                client, model, messages, tools=tools, response_format=response_format, **kwargs,
+                client, model, messages, format=format, tools=tools, response_format=response_format, **kwargs,
             )
             if response.tool_calls:
                 for index, tool_call in enumerate(response.tool_calls):
@@ -605,6 +613,8 @@ class AzureFoundryAdapter(LLMAdapter):
             yield response
             return
 
-        async with aclosing(self._stream_completion(client, model, messages, tools, response_format, kwargs)) as stream:
+        async with aclosing(self._stream_completion(
+            client, model, messages, tools, response_format, kwargs, format=format,
+        )) as stream:
             async for item in stream:
                 yield item

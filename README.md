@@ -109,8 +109,9 @@ to false. Image attachments are unavailable on this route. Configuring
 `vision = true` raises an error at route creation. With tools and streaming enabled,
 leaving `streaming_tools` disabled sends tool turns as non-streaming requests.
 Choose `none` (default), `json_object`,
-or `json_schema` for `structured_output`. JSON-object mode supports legacy
-`format="json"`. Typed Pydantic requests require JSON Schema mode.
+or `json_schema` for `structured_output`. JSON-object mode supports
+`format="json"` on streaming and non-streaming requests. Typed Pydantic
+requests require JSON Schema mode.
 The adapter sends `store: false`
 on every Chat Completions request. It keeps separate `reasoning_content`
 in the raw response and drops a DeepSeek `<think>` block that starts at the

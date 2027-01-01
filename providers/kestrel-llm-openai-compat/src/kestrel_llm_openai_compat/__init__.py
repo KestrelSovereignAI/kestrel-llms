@@ -334,6 +334,7 @@ async def stream_with_tool_calls(
     passthrough_keys: Iterable[str] = STANDARD_COMPLETION_KWARGS,
     message_normalizer: MessageNormalizer = normalize_messages,
     *,
+    request_format: Optional[str] = None,
     strict_tool_calls: bool = False,
     content_filter: Optional[ContentFilter] = None,
     finalize_content: Optional[Callable[[], str]] = None,
@@ -351,7 +352,7 @@ async def stream_with_tool_calls(
     ``LLMResponse``.
     """
     extra = completion_kwargs(
-        None, tools, response_format, kwargs, passthrough_keys=passthrough_keys, strict_schema=strict_schema,
+        request_format, tools, response_format, kwargs, passthrough_keys=passthrough_keys, strict_schema=strict_schema,
         response_schema=response_schema,
     )
     extra["stream_options"] = {"include_usage": True}

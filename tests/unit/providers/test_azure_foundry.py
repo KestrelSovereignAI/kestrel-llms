@@ -1696,3 +1696,38 @@ def test_foundry_network_guard_blocks_nonloopback_connect_and_dns():
             sock.connect(("192.0.2.1", 443))
     with pytest.raises(pytest.fail.Exception, match="DNS operation"):
         socket.getaddrinfo(f"{TEST_RESOURCE}.openai.azure.com", 443)
+
+
+@pytest.mark.parametrize("path", ["text-stream", "tool-stream", "tool-handoff"])
+@pytest.mark.parametrize("mode", ["none", "json_object"])
+async def test_foundry_json_object_format_is_consistent_across_stream_paths(route, wire, path, mode):
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key",
+        "capabilities": {
+            "streaming": True, "tools": True, "streaming_tools": path == "tool-stream",
+            "structured_output": mode,
+        },
+    })
+    answer = '{"status":"ok"}'
+    wire.reply["choices"][0]["message"]["content"] = answer
+    wire.frames = [chunk({"content": answer}, reason="stop")]
+    options = {} if path == "text-stream" else {"tools": [TOOL]}
+    method = (
+        info.adapter.get_streaming_response if path == "text-stream"
+        else info.adapter.get_streaming_response_with_tools
+    )
+    try:
+        stream = method(info.client, info.model, MESSAGES, format="json", **options)
+        if mode == "none":
+            with pytest.raises(ValueError, match="JSON object structured output is disabled"):
+                _ = [item async for item in stream]
+            assert not wire.requests
+        else:
+            events = [item async for item in stream]
+            assert events[-1].content == answer
+            [request] = wire.requests
+            body = json.loads(request.content)
+            assert body["response_format"] == {"type": "json_object"}
+            assert body.get("stream", False) is (path != "tool-handoff")
+    finally:
+        await info.client.close()
