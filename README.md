@@ -81,10 +81,11 @@ Use the underlying model ID in `deployment_model`. The adapter reports
 Entra ID is the default. The adapter uses managed identity on Azure Container
 Apps and the Azure Identity default credential chain elsewhere.
 `managed_identity_client_id` explicitly selects a user-assigned identity.
-The adapter obtains and refreshes a token for
-`https://cognitiveservices.azure.com/.default`. Microsoft’s current Foundry v1
-examples use `https://ai.azure.com/.default`. Confirm the required audience on
-the deployment before enabling the route. To select API-key mode, configure
+The `entra_audience` route setting defaults to
+`https://cognitiveservices.azure.com/.default`. Set it to
+`https://ai.azure.com/.default` for deployments that require the audience in
+Microsoft's current Foundry v1 examples. Each route requests tokens for its
+configured audience. To select API-key mode, configure
 `api_key_env` with the secret's environment variable name or pass `api_key`
 through the provider configuration.
 [Microsoft v1 authentication examples](https://learn.microsoft.com/en-us/azure/foundry/openai/api-version-lifecycle)

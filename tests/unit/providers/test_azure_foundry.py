@@ -50,7 +50,7 @@ def wire(monkeypatch):
     monkeypatch.setattr(foundry, "DefaultAzureCredential", unexpected_credential)
     monkeypatch.setattr(foundry, "ManagedIdentityCredential", unexpected_credential)
     peer = SimpleNamespace(requests=[], reply=openai_response().model_dump(), frames=None, status=200)
-    native_client = foundry.openai.AsyncOpenAI
+    native_client = foundry._FoundryOpenAI
 
     def respond(request):
         peer.requests.append(request)
@@ -80,7 +80,7 @@ def wire(monkeypatch):
             transport=httpx2.MockTransport(respond),
         ))
 
-    monkeypatch.setattr(foundry.openai, "AsyncOpenAI", make_client)
+    monkeypatch.setattr(foundry, "_FoundryOpenAI", make_client)
     return peer
 
 
@@ -270,7 +270,7 @@ async def test_entra_failure_never_falls_back_to_ambient_keys(route, wire, monke
 def test_invalid_config_is_rejected_before_client_creation(route, monkeypatch, overrides, error):
     monkeypatch.delenv("OWNED_MISSING_FOUNDRY_KEY", raising=False)
     native = Mock()
-    monkeypatch.setattr(foundry.openai, "AsyncOpenAI", native)
+    monkeypatch.setattr(foundry, "_FoundryOpenAI", native)
     with pytest.raises(ValueError, match=error):
         foundry.AzureFoundryAdapter.create_provider({**route, **overrides})
     native.assert_not_called()
@@ -562,3 +562,70 @@ async def test_streaming_zero_argument_call_requires_an_explicit_object(tool_rou
             info.client, info.model, MESSAGES, tools=[TOOL],
         ):
             pass
+
+@pytest.mark.parametrize("entra", [False, True], ids=["key", "entra"])
+async def test_foundry_auth_ignores_ambient_openai_headers(route, wire, monkeypatch, entra):
+    monkeypatch.setenv(
+        "OPENAI_CUSTOM_HEADERS",
+        "aUtHoRiZaTiOn: Bearer ambient-test\nAPI-KEY: ambient-test\nX-Api-Key: ambient-test\n"
+        "Ocp-Apim-Subscription-Key: ambient-test\nOpenAI-Organization: ambient-test\nOpenAI-Project: ambient-test",
+    )
+    config = {**route, "api_key": "explicit-key"}
+    expected = "Bearer explicit-key"
+    if entra:
+        config.pop("api_key")
+        expected = "Bearer entra-test"
+        credential = SimpleNamespace(
+            get_token=AsyncMock(return_value=AccessToken("entra-test", int(time.time()) + 1000)),
+            close=AsyncMock(),
+        )
+        monkeypatch.setattr(foundry, "DefaultAzureCredential", lambda: credential)
+    info = foundry.AzureFoundryAdapter.create_provider(config)
+    try:
+        await info.adapter.get_response(info.client, info.model, MESSAGES)
+        [request] = wire.requests
+        assert request.headers["authorization"] == expected
+        assert "api-key" not in request.headers
+        assert "x-api-key" not in request.headers
+        assert "ocp-apim-subscription-key" not in request.headers
+        assert "openai-organization" not in request.headers
+        assert "openai-project" not in request.headers
+    finally:
+        await info.client.close()
+
+
+@pytest.mark.parametrize("managed", [False, True], ids=["default-chain", "managed-identity"])
+@pytest.mark.parametrize("audience", [
+    "https://ai.azure.com/.default",
+    "https://cognitiveservices.azure.com/.default",
+])
+async def test_entra_route_audience_is_used_without_retry(route, wire, monkeypatch, managed, audience):
+    credential = SimpleNamespace(
+        get_token=AsyncMock(return_value=AccessToken("entra-test", int(time.time()) + 1000)),
+        close=AsyncMock(),
+    )
+    config = {**route, "entra_audience": audience}
+    if managed:
+        config["managed_identity_client_id"] = "test-client"
+        monkeypatch.setattr(foundry, "ManagedIdentityCredential", lambda **_: credential)
+    else:
+        monkeypatch.setattr(foundry, "DefaultAzureCredential", lambda: credential)
+    wire.status = 401
+    info = foundry.AzureFoundryAdapter.create_provider(config)
+    try:
+        with pytest.raises(foundry.openai.AuthenticationError):
+            await info.adapter.get_response(info.client, info.model, MESSAGES)
+        credential.get_token.assert_awaited_once_with(audience)
+        assert len(wire.requests) == 1
+    finally:
+        await info.client.close()
+
+
+def test_entra_route_rejects_unapproved_audience(route, monkeypatch):
+    credential = Mock()
+    monkeypatch.setattr(foundry, "DefaultAzureCredential", credential)
+    with pytest.raises(ValueError, match="entra_audience"):
+        foundry.AzureFoundryAdapter.create_provider({
+            **route, "entra_audience": "https://example.invalid/.default",
+        })
+    credential.assert_not_called()

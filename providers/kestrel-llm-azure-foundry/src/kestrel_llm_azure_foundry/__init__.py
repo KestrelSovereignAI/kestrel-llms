@@ -39,7 +39,12 @@ from kestrel_sdk.llm import (
     VisionInputMode,
 )
 
-_ENTRA_SCOPE = "https://cognitiveservices.azure.com/.default"
+_DEFAULT_ENTRA_AUDIENCE = "https://cognitiveservices.azure.com/.default"
+_ENTRA_AUDIENCES = (_DEFAULT_ENTRA_AUDIENCE, "https://ai.azure.com/.default")
+_AMBIENT_AUTH_HEADERS = frozenset({
+    "authorization", "api-key", "x-api-key", "ocp-apim-subscription-key",
+    "openai-organization", "openai-project",
+})
 _ENDPOINT = re.compile(
     r"https://[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.(?:openai|services\.ai)\.azure\.com/openai/v1/?"
 )
@@ -89,6 +94,16 @@ class _DeepSeekContent:
         return "".join(visible)
 
 
+class _FoundryOpenAI(openai.AsyncOpenAI):
+    @property
+    def default_headers(self) -> dict[str, str | openai.Omit]:
+        # The SDK builds per-request bearer auth separately from default headers.
+        return {
+            name: value for name, value in super().default_headers.items()
+            if name.lower() not in _AMBIENT_AUTH_HEADERS
+        }
+
+
 class _FoundryClient:
     """Own the OpenAI client and its optional Azure Identity transport."""
 
@@ -131,8 +146,10 @@ def _get_api_key(config: dict[str, Any]) -> str | None:
     return None
 
 
-def _entra_token_provider(credential: AsyncTokenCredential) -> Callable[[], Awaitable[str]]:
-    get_token = get_bearer_token_provider(credential, _ENTRA_SCOPE)
+def _entra_token_provider(
+    credential: AsyncTokenCredential, audience: str,
+) -> Callable[[], Awaitable[str]]:
+    get_token = get_bearer_token_provider(credential, audience)
 
     async def token() -> str:
         try:
@@ -233,6 +250,12 @@ class AzureFoundryAdapter(LLMAdapter):
             raise ValueError("Azure Foundry context_window must be a positive token count.")
         capabilities = _deployment_capabilities(config, deployment_type)
 
+        audience = config.get("entra_audience", _DEFAULT_ENTRA_AUDIENCE)
+        if audience not in _ENTRA_AUDIENCES:
+            raise ValueError(
+                "Azure Foundry entra_audience must be https://cognitiveservices.azure.com/.default "
+                "or https://ai.azure.com/.default."
+            )
         credential = None
         api_key = _get_api_key(config)
         client_id = config.get("managed_identity_client_id")
@@ -245,14 +268,14 @@ class AzureFoundryAdapter(LLMAdapter):
                 credential = ManagedIdentityCredential(client_id=client_id)
             else:
                 credential = DefaultAzureCredential()
-            api_key = _entra_token_provider(credential)
+            api_key = _entra_token_provider(credential, audience)
 
         return ProviderInfo(
             name=f"{cls.provider_name}:api",
             vendor=cls.provider_name,
             route="api",
             client=_FoundryClient(
-                openai.AsyncOpenAI(api_key=api_key, base_url=base_url, max_retries=0), credential
+                _FoundryOpenAI(api_key=api_key, base_url=base_url, max_retries=0), credential
             ),
             adapter=cls(model, family, deployment_type, context_window, capabilities),
             model=model,
