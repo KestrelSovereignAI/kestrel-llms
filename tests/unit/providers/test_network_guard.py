@@ -12,8 +12,7 @@ import pytest
 
 
 UNMOCKED_HOST = "unmocked.example.invalid"
-PUBLIC_NAME = "example.com"
-PUBLIC_ADDRESS = "1.1.1.1"
+TEST_NET_ADDRESS = "192.0.2.1"
 
 
 def blocked(operation, host):
@@ -44,23 +43,25 @@ async def test_network_guard_blocks_aiohttp():
             await client.get(f"http://{UNMOCKED_HOST}/")
 
 
-def test_network_guard_blocks_create_connection():
-    with blocked("socket.getaddrinfo", PUBLIC_ADDRESS):
-        socket.create_connection((PUBLIC_ADDRESS, 443), timeout=1)
+@pytest.mark.parametrize("host", [TEST_NET_ADDRESS, "2001:db8::1"])
+def test_network_guard_blocks_create_connection(host):
+    with blocked("socket.getaddrinfo", host):
+        socket.create_connection((host, 443), timeout=1)
 
 
 @pytest.mark.parametrize("method", ["connect", "connect_ex", "sendto"])
 def test_network_guard_blocks_direct_socket_operations(method):
     with socket.socket(type=socket.SOCK_DGRAM) as sock:
-        args = (b"x", (PUBLIC_ADDRESS, 443)) if method == "sendto" else ((PUBLIC_ADDRESS, 443),)
-        with blocked(f"socket.{method}", PUBLIC_ADDRESS):
+        address = (TEST_NET_ADDRESS, 443)
+        args = (b"x", address) if method == "sendto" else (address,)
+        with blocked(f"socket.{method}", TEST_NET_ADDRESS):
             getattr(sock, method)(*args)
 
 
 def test_network_guard_blocks_implicit_socket_dns():
     with socket.socket() as sock:
-        with blocked("socket.connect", PUBLIC_NAME):
-            sock.connect((PUBLIC_NAME, 443))
+        with blocked("socket.connect", UNMOCKED_HOST):
+            sock.connect((UNMOCKED_HOST, 443))
 
 
 def test_network_guard_blocks_ipv4_mapped_addresses():
@@ -70,9 +71,9 @@ def test_network_guard_blocks_ipv4_mapped_addresses():
 
 
 @pytest.mark.parametrize("method", ["getaddrinfo", "gethostbyname", "gethostbyname_ex"])
-def test_network_guard_blocks_public_dns(method):
-    args = (PUBLIC_NAME, 443) if method == "getaddrinfo" else (PUBLIC_NAME,)
-    with blocked(f"socket.{method}", PUBLIC_NAME):
+def test_network_guard_blocks_nonloopback_dns(method):
+    args = (UNMOCKED_HOST, 443) if method == "getaddrinfo" else (UNMOCKED_HOST,)
+    with blocked(f"socket.{method}", UNMOCKED_HOST):
         getattr(socket, method)(*args)
 
 
