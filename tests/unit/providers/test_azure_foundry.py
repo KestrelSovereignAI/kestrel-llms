@@ -1207,3 +1207,16 @@ async def test_foundry_emits_an_object_root_for_recursive_models(route, wire):
         assert schema["$defs"]["Tree"]["required"] == ["label", "children"]
     finally:
         await info.client.close()
+
+
+def test_foundry_uses_the_next_compat_patch_release():
+    from importlib.metadata import requires, version
+
+    from packaging.requirements import Requirement
+
+    assert version("kestrel-llm-openai-compat") == "0.2.1"
+    dependencies = {
+        requirement.name: requirement
+        for requirement in map(Requirement, requires("kestrel-llm-azure-foundry") or [])
+    }
+    assert str(dependencies["kestrel-llm-openai-compat"].specifier) == "<0.3,>=0.2.1"
