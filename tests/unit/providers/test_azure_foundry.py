@@ -15,7 +15,7 @@ from azure.core.credentials import AccessToken
 from azure.core.exceptions import ClientAuthenticationError
 from azure.core.pipeline.policies import _authentication
 from azure.identity import CredentialUnavailableError
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 import kestrel_llm_azure_foundry as foundry
 from completion_peer import chunk, openai_response
@@ -712,6 +712,71 @@ def test_foundry_strict_schema_normalization_is_opt_in():
         completion_kwargs(None, None, ArbitraryKeys, {}, strict_schema=True)
 
 
+class UniqueTags(BaseModel):
+    tags: set[str]
+
+
+class ShortLabel(BaseModel):
+    label: str = Field(max_length=12)
+
+
+class NonnegativeCount(BaseModel):
+    count: int = Field(ge=0)
+
+
+class NestedLabel(BaseModel):
+    detail: ShortLabel
+
+
+def test_foundry_accepts_property_names_that_match_unsupported_keywords():
+    from kestrel_llm_openai_compat import strict_json_schema
+
+    class KeywordNames(BaseModel):
+        format: str
+        minimum: int
+        uniqueItems: list[str]
+
+    schema = strict_json_schema(KeywordNames)
+    assert schema["required"] == ["format", "minimum", "uniqueItems"]
+    assert schema["properties"]["uniqueItems"]["items"] == {"type": "string"}
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["get_response", "typed-stream"])
+@pytest.mark.parametrize(("model", "content", "path", "keyword"), [
+    (UniqueTags, '{"tags":["example"]}', '$["properties"]["tags"]', "uniqueItems"),
+    (ShortLabel, '{"label":"example"}', '$["properties"]["label"]', "maxLength"),
+    (NonnegativeCount, '{"count":1}', '$["properties"]["count"]', "minimum"),
+    (NestedLabel, '{"detail":{"label":"example"}}', '$["$defs"]["ShortLabel"]["properties"]["label"]', "maxLength"),
+], ids=["set", "string-constraint", "number-constraint", "nested-definition"])
+async def test_foundry_refuses_unsupported_strict_schema_before_request(
+    route, wire, monkeypatch, streaming, model, content, path, keyword,
+):
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key",
+        "capabilities": {"structured_output": "json_schema", "streaming": True},
+    })
+    wire.reply["choices"][0]["message"]["content"] = content
+    wire.frames = [chunk({"content": content}, reason="stop")]
+    completions = info.client.chat.completions
+    create = Mock(wraps=completions.create)
+    monkeypatch.setattr(completions, "create", create)
+    try:
+        with pytest.raises(ValueError, match="unsupported") as caught:
+            if streaming:
+                _ = [response async for response in info.adapter.get_streaming_response(
+                    info.client, info.model, MESSAGES, response_format=model,
+                )]
+            else:
+                await info.adapter.get_response(info.client, info.model, MESSAGES, response_format=model)
+        error = str(caught.value)
+        assert model.__name__ in error and path in error and keyword in error
+        assert "Remove the constraint or check it after the reply" in error
+        create.assert_not_called()
+        assert not wire.requests
+    finally:
+        await info.client.close()
+
+
 @pytest.mark.parametrize("streaming", [False, True])
 async def test_foundry_strict_schema_closes_nested_objects_and_requires_defaults(route, wire, streaming):
     info = foundry.AzureFoundryAdapter.create_provider({
@@ -1042,11 +1107,11 @@ async def test_foundry_validates_the_single_schema_generated_for_the_request(rou
         "capabilities": {"streaming": True, "structured_output": "json_schema"},
     })
     original = NestedAnswer.model_json_schema()
-    original["properties"]["entries"]["minItems"] = 1
+    original["$defs"]["Detail"]["properties"]["score"]["enum"] = [0, 2]
     builder = Mock(side_effect=lambda: deepcopy(original))
     monkeypatch.setattr(NestedAnswer, "model_json_schema", builder)
     valid = '{"entries":[{"note":null,"score":0}],"fallback":null}'
-    invalid = '{"entries":[],"fallback":null}'
+    invalid = '{"entries":[{"note":null,"score":1}],"fallback":null}'
 
     async def request(content):
         wire.reply["choices"][0]["message"]["content"] = content
@@ -1066,7 +1131,7 @@ async def test_foundry_validates_the_single_schema_generated_for_the_request(rou
             await request(invalid)
         builder.assert_called_once_with()
         schema = json.loads(wire.requests[-1].content)["response_format"]["json_schema"]["schema"]
-        assert schema["properties"]["entries"]["minItems"] == 1
+        assert schema["$defs"]["Detail"]["properties"]["score"]["enum"] == [0, 2]
     finally:
         await info.client.close()
 
@@ -1445,9 +1510,10 @@ async def test_foundry_never_follows_completion_redirects(route, monkeypatch, st
 @pytest.mark.parametrize(("constraints", "valid", "invalid"), [
     ({"enum": [0.0, 0.1, 1.0]}, ("0.0", "1e-1", "1.0"), ("1e-400", "1.00000000000000000000000000001")),
     ({"type": "integer"}, ("1.00", "2e1"), ("1e-400", "1.00000000000000000000000000001")),
-    ({"multipleOf": 0.1}, ("0", "3e-1", "1e300"), ("1e-400", "0.30000000000000000000000000001")),
-    ({"maximum": 0.1}, ("0.1", "0.09"), ("0.10000000000000000000000000001",)),
-], ids=["enum", "integer", "multiple", "maximum"])
+    ({"enum": [0, 0.3, 1e300]}, ("0", "3e-1", "1e300"), ("1e-400", "0.30000000000000000000000000001")),
+    ({"anyOf": [{"enum": [0.1, 0.09]}, {"enum": [0.125]}]}, ("0.1", "0.09", "0.125"),
+     ("0.10000000000000000000000000001",)),
+], ids=["enum", "integer", "large-enum", "union"])
 async def test_foundry_validates_typed_numbers_at_wire_precision(
     route, wire, monkeypatch, method, constraints, valid, invalid,
 ):

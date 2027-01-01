@@ -13,6 +13,7 @@ from typing import (
     Callable,
     Dict,
     Iterable,
+    Iterator,
     List,
     Optional,
     Sequence,
@@ -106,23 +107,48 @@ def normalize_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 MessageNormalizer = Callable[[List[Dict[str, Any]]], List[Dict[str, Any]]]
 ContentFilter = Callable[[str], str]
 
+# https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/structured-outputs#unsupported-type-specific-keywords
+# The table spells the JSON Schema keyword minLength as minlength.
+_AZURE_UNSUPPORTED_STRICT_SCHEMA_KEYWORDS = frozenset({
+    "minlength", "minLength", "maxLength", "pattern", "format",
+    "minimum", "maximum", "multipleOf",
+    "patternProperties", "unevaluatedProperties", "propertyNames", "minProperties", "maxProperties",
+    "unevaluatedItems", "contains", "minContains", "maxContains", "minItems", "maxItems", "uniqueItems",
+})
 
-def _normalize_strict_schema(schema: Dict[str, Any]) -> None:
-    """Close Pydantic object schemas and require every declared property."""
+
+def _schema_nodes(
+    schema: Any, path: tuple[str | int, ...] = (),
+) -> Iterator[tuple[Dict[str, Any], tuple[str | int, ...]]]:
+    """Visit subschemas without inspecting field names or annotation values as keywords."""
+    if not isinstance(schema, dict):
+        return
+    yield schema, path
+    for key in ("properties", "$defs", "definitions", "dependentSchemas", "dependencies"):
+        children = schema.get(key)
+        if isinstance(children, dict):
+            for name, child in children.items():
+                yield from _schema_nodes(child, (*path, key, name))
+    for key in (
+        "items", "prefixItems", "anyOf", "allOf", "oneOf", "additionalItems",
+        "additionalProperties", "not", "if", "then", "else", "contentSchema",
+    ):
+        child = schema.get(key)
+        if isinstance(child, list):
+            for index, item in enumerate(child):
+                yield from _schema_nodes(item, (*path, key, index))
+        elif isinstance(child, dict):
+            yield from _schema_nodes(child, (*path, key))
+
+
+def _normalize_strict_schema_node(schema: Dict[str, Any]) -> None:
+    """Remove defaults and close objects in a single schema node."""
     schema.pop("default", None)
     if schema.get("type") == "object":
         if schema.get("additionalProperties", False) is not False:
             raise ValueError("Strict JSON Schema does not support arbitrary object properties.")
         schema["additionalProperties"] = False
         schema["required"] = list(schema.get("properties", {}))
-    for key in ("properties", "$defs", "definitions"):
-        for child in schema.get(key, {}).values():
-            _normalize_strict_schema(child)
-    if isinstance(schema.get("items"), dict):
-        _normalize_strict_schema(schema["items"])
-    for key in ("anyOf", "allOf", "oneOf", "prefixItems"):
-        for child in schema.get(key, []):
-            _normalize_strict_schema(child)
 
 
 def strict_json_schema(response_format: Type[BaseModel]) -> Dict[str, Any]:
@@ -141,7 +167,17 @@ def strict_json_schema(response_format: Type[BaseModel]) -> Dict[str, Any]:
             f"{response_format.__name__} has a non-object JSON schema root. "
             "For strict structured output, wrap the response in an object model."
         )
-    _normalize_strict_schema(schema)
+    nodes = list(_schema_nodes(schema))
+    for node, path in nodes:
+        for keyword in node:
+            if keyword in _AZURE_UNSUPPORTED_STRICT_SCHEMA_KEYWORDS:
+                location = "$" + "".join(f"[{json.dumps(part)}]" for part in path)
+                raise ValueError(
+                    f"{response_format.__name__} has unsupported Azure strict JSON Schema "
+                    f"keyword {keyword!r} at {location}. Remove the constraint or check it after the reply."
+                )
+    for node, _ in nodes:
+        _normalize_strict_schema_node(node)
     return schema
 
 
