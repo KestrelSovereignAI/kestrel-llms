@@ -1,15 +1,12 @@
 """Verify Azure Foundry auth and Chat Completions on the real SDK request path."""
 
-import ipaddress
 import json
-import socket
 import time
 from types import SimpleNamespace
 from typing import Literal, Optional
 from unittest.mock import AsyncMock, Mock, call
 
 import aiohttp
-import httpx
 import httpx2
 import pytest
 from azure.core.credentials import AccessToken
@@ -33,64 +30,6 @@ class Answer(BaseModel):
 MESSAGES = [{"role": "user", "content": "Status?"}]
 TOOL = {"type": "function", "function": {"name": "record"}}
 TEST_RESOURCE = "kestrel-unit-no-such-resource"
-
-
-@pytest.fixture(autouse=True)
-def block_real_foundry_network(monkeypatch):
-    def block_http(*args, **kwargs):
-        pytest.fail("Foundry unit test blocked real outbound HTTP. Install a mock transport.")
-
-    async def block_async_http(*args, **kwargs):
-        block_http()
-
-    for library in (httpx, httpx2):
-        monkeypatch.setattr(library.HTTPTransport, "handle_request", block_http)
-        monkeypatch.setattr(library.AsyncHTTPTransport, "handle_async_request", block_async_http)
-    monkeypatch.setattr(aiohttp.BaseConnector, "connect", block_async_http)
-
-    # Keep a lower-level barrier if a test changes the default transport path.
-    def block_socket(*args, **kwargs):
-        pytest.fail("Foundry unit test blocked a real socket or DNS operation.")
-
-    def loopback_only(operation):
-        def guarded(sock, *args):
-            address = args[-1]
-            if sock.family in (socket.AF_INET, socket.AF_INET6) and isinstance(address, tuple):
-                try:
-                    host = ipaddress.ip_address(address[0])
-                except ValueError:
-                    pass
-                else:
-                    if host.is_loopback:
-                        return operation(sock, *args)
-            block_socket()
-
-        return guarded
-
-    for method in ("getaddrinfo", "gethostbyname", "gethostbyname_ex"):
-        monkeypatch.setattr(socket, method, block_socket)
-    for method in ("connect", "connect_ex", "sendto"):
-        monkeypatch.setattr(socket.socket, method, loopback_only(getattr(socket.socket, method)))
-
-
-@pytest.mark.parametrize("client_library", [httpx, httpx2], ids=["httpx", "httpx2"])
-def test_foundry_network_guard_blocks_sync_httpx(client_library):
-    with client_library.Client(trust_env=False) as client:
-        with pytest.raises(pytest.fail.Exception, match="blocked real outbound HTTP"):
-            client.get("http://unmocked.example.invalid/")
-
-
-@pytest.mark.parametrize("client_library", [httpx, httpx2], ids=["httpx", "httpx2"])
-async def test_foundry_network_guard_blocks_async_httpx(client_library):
-    async with client_library.AsyncClient(trust_env=False) as client:
-        with pytest.raises(pytest.fail.Exception, match="blocked real outbound HTTP"):
-            await client.get("http://unmocked.example.invalid/")
-
-
-async def test_foundry_network_guard_blocks_aiohttp():
-    async with aiohttp.ClientSession(trust_env=False) as client:
-        with pytest.raises(pytest.fail.Exception, match="blocked real outbound HTTP"):
-            await client.get("http://unmocked.example.invalid/")
 
 
 @pytest.fixture
@@ -311,9 +250,9 @@ async def test_entra_failure_never_falls_back_to_ambient_keys(route, wire, monke
 
 
 @pytest.mark.parametrize(("overrides", "error"), [
-    ({"base_url": "https://elsewhere.example/openai/v1/"}, "base_url"),
-    ({"base_url": "https://owned.openai.azure.com@elsewhere.example/openai/v1/"}, "base_url"),
-    ({"base_url": "https://owned.openai.azure.com/openai/v1/?version=old"}, "base_url"),
+    ({"base_url": "https://elsewhere.example.invalid/openai/v1/"}, "base_url"),
+    ({"base_url": f"https://{TEST_RESOURCE}.openai.azure.com@elsewhere.example.invalid/openai/v1/"}, "base_url"),
+    ({"base_url": f"https://{TEST_RESOURCE}.openai.azure.com/openai/v1/?version=old"}, "base_url"),
     ({"model": "auto"}, "specific deployment"),
     ({"deployment_model": None}, "deployment_model"),
     ({"deployment_model": "gpt"}, "deployment_model"),
@@ -1741,33 +1680,6 @@ async def test_foundry_default_chain_never_builds_or_calls_managed_identity(rout
         await info.client.close()
 
 
-def test_foundry_network_guard_permits_socketpair_fallback():
-    if hasattr(socket, "_fallback_socketpair"):
-        reader, writer = socket._fallback_socketpair()
-        with reader, writer:
-            writer.sendall(b"x")
-            assert reader.recv(1) == b"x"
-    else:
-        with socket.socket() as listener, socket.socket() as writer:
-            listener.bind(("127.0.0.1", 0))
-            listener.listen()
-            writer.settimeout(1)
-            writer.connect(listener.getsockname())
-            reader, _ = listener.accept()
-            with reader:
-                reader.settimeout(1)
-                writer.sendall(b"x")
-                assert reader.recv(1) == b"x"
-
-
-def test_foundry_network_guard_blocks_nonloopback_connect_and_dns():
-    with socket.socket() as sock:
-        with pytest.raises(pytest.fail.Exception, match="blocked a real socket"):
-            sock.connect(("192.0.2.1", 443))
-    with pytest.raises(pytest.fail.Exception, match="DNS operation"):
-        socket.getaddrinfo(f"{TEST_RESOURCE}.openai.azure.com", 443)
-
-
 @pytest.mark.parametrize("path", ["text-stream", "tool-stream", "tool-handoff"])
 @pytest.mark.parametrize("mode", ["none", "json_object"])
 async def test_foundry_json_object_format_is_consistent_across_stream_paths(route, wire, path, mode):
@@ -2032,7 +1944,7 @@ async def test_foundry_accepts_plain_union_as_anyof(route, wire, streaming):
 def workload_identity_environment(monkeypatch, tmp_path):
     for name in ("IDENTITY_ENDPOINT", "IDENTITY_HEADER", "IDENTITY_SERVER_THUMBPRINT", "MSI_ENDPOINT", "IMDS_ENDPOINT"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("AZURE_AUTHORITY_HOST", "https://login.microsoftonline.com")
+    monkeypatch.setenv("AZURE_AUTHORITY_HOST", "https://authority.example.invalid")
     monkeypatch.setenv("AZURE_TENANT_ID", "00000000-0000-4000-8000-000000000001")
     monkeypatch.setenv("AZURE_CLIENT_ID", "00000000-0000-4000-8000-000000000002")
     monkeypatch.setenv("AZURE_FEDERATED_TOKEN_FILE", str(tmp_path / "unused-fake-token"))

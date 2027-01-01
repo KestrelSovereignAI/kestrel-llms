@@ -128,9 +128,14 @@ async def test_installed_entry_points_load_and_build_their_native_clients(monkey
         assert entry.value == expected
         adapter_type = entry.load()
         assert adapter_type.__module__ + ":" + adapter_type.__name__ == expected
-        config = {"api_key": "owned-entry-point-key"}
+        config = {"api_key": "owned-entry-point-key", "base_url": "https://provider.example.invalid"}
         if provider == "bedrock":
-            config = {"region": "us-east-1", "aws_access_key_id": "owned-access", "aws_secret_access_key": "owned-secret"}
+            config = {
+                "endpoint_url": "https://provider.example.invalid",
+                "region": "us-east-1",
+                "aws_access_key_id": "owned-access",
+                "aws_secret_access_key": "owned-secret",
+            }
         if provider == "azure-foundry":
             config.update(
                 base_url="https://kestrel-unit-no-such-resource.openai.azure.com/openai/v1/",

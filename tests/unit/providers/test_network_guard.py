@@ -1,0 +1,149 @@
+"""Exercise the shared guard through transports, resolvers, and sockets."""
+
+import ipaddress
+import re
+import socket
+import sys
+
+import aiohttp
+import httpx
+import httpx2
+import pytest
+
+
+UNMOCKED_HOST = "unmocked.example.invalid"
+PUBLIC_NAME = "example.com"
+PUBLIC_ADDRESS = "1.1.1.1"
+
+
+def blocked(operation, host):
+    message = (
+        rf"test_network_guard\.py::test_.* blocked external network via {re.escape(operation)} "
+        rf"for '{re.escape(host)}'\. Install a mock transport\."
+    )
+    return pytest.raises(pytest.fail.Exception, match=message)
+
+
+@pytest.mark.parametrize("library", [httpx, httpx2], ids=["httpx", "httpx2"])
+def test_network_guard_blocks_sync_httpx(library):
+    with library.Client(trust_env=False) as client:
+        with blocked("socket.getaddrinfo", UNMOCKED_HOST):
+            client.get(f"http://{UNMOCKED_HOST}/")
+
+
+@pytest.mark.parametrize("library", [httpx, httpx2], ids=["httpx", "httpx2"])
+async def test_network_guard_blocks_async_httpx(library):
+    async with library.AsyncClient(trust_env=False) as client:
+        with blocked("socket.getaddrinfo", UNMOCKED_HOST):
+            await client.get(f"http://{UNMOCKED_HOST}/")
+
+
+async def test_network_guard_blocks_aiohttp():
+    async with aiohttp.ClientSession(trust_env=False) as client:
+        with blocked("socket.getaddrinfo", UNMOCKED_HOST):
+            await client.get(f"http://{UNMOCKED_HOST}/")
+
+
+def test_network_guard_blocks_create_connection():
+    with blocked("socket.getaddrinfo", PUBLIC_ADDRESS):
+        socket.create_connection((PUBLIC_ADDRESS, 443), timeout=1)
+
+
+@pytest.mark.parametrize("method", ["connect", "connect_ex", "sendto"])
+def test_network_guard_blocks_direct_socket_operations(method):
+    with socket.socket(type=socket.SOCK_DGRAM) as sock:
+        args = (b"x", (PUBLIC_ADDRESS, 443)) if method == "sendto" else ((PUBLIC_ADDRESS, 443),)
+        with blocked(f"socket.{method}", PUBLIC_ADDRESS):
+            getattr(sock, method)(*args)
+
+
+def test_network_guard_blocks_implicit_socket_dns():
+    with socket.socket() as sock:
+        with blocked("socket.connect", PUBLIC_NAME):
+            sock.connect((PUBLIC_NAME, 443))
+
+
+def test_network_guard_blocks_ipv4_mapped_addresses():
+    host = "::ffff:127.0.0.1"
+    with blocked("socket.getaddrinfo", host):
+        socket.getaddrinfo(host, 443)
+
+
+@pytest.mark.parametrize("method", ["getaddrinfo", "gethostbyname", "gethostbyname_ex"])
+def test_network_guard_blocks_public_dns(method):
+    args = (PUBLIC_NAME, 443) if method == "getaddrinfo" else (PUBLIC_NAME,)
+    with blocked(f"socket.{method}", PUBLIC_NAME):
+        getattr(socket, method)(*args)
+
+
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "127.0.0.2", "::1"])
+def test_network_guard_resolves_loopback(host):
+    records = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    addresses = {ipaddress.ip_address(record[4][0]) for record in records}
+    assert addresses and all(address.is_loopback for address in addresses)
+    if host != "localhost":
+        assert addresses == {ipaddress.ip_address(host)}
+
+
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1"])
+def test_network_guard_resolves_loopback_with_legacy_functions(host):
+    assert socket.gethostbyname(host) == "127.0.0.1"
+    assert socket.gethostbyname_ex(host) == (host, [], ["127.0.0.1"])
+
+
+def test_network_guard_permits_loopback_round_trip():
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(1)
+        with socket.create_connection(("localhost", listener.getsockname()[1]), timeout=1) as writer:
+            reader, _ = listener.accept()
+            with reader:
+                reader.settimeout(1)
+                writer.sendall(b"x")
+                assert reader.recv(1) == b"x"
+
+
+def test_network_guard_permits_loopback_sendto():
+    with socket.socket(type=socket.SOCK_DGRAM) as reader, socket.socket(type=socket.SOCK_DGRAM) as writer:
+        reader.bind(("127.0.0.1", 0))
+        reader.settimeout(1)
+        writer.sendto(b"x", 0, reader.getsockname())
+        assert reader.recv(1) == b"x"
+
+
+@pytest.mark.skipif(sys.platform == "win32" or not hasattr(socket, "AF_UNIX"), reason="requires Unix sockets")
+def test_network_guard_permits_unix_sockets(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with socket.socket(socket.AF_UNIX) as listener, socket.socket(socket.AF_UNIX) as writer:
+        listener.bind("guard.sock")
+        listener.listen()
+        listener.settimeout(1)
+        writer.settimeout(1)
+        writer.connect("guard.sock")
+        reader, _ = listener.accept()
+        with reader:
+            reader.settimeout(1)
+            writer.sendall(b"x")
+            assert reader.recv(1) == b"x"
+
+
+def test_network_guard_permits_socketpair_fallback():
+    if hasattr(socket, "_fallback_socketpair"):
+        reader, writer = socket._fallback_socketpair()
+        with reader, writer:
+            writer.sendall(b"x")
+            assert reader.recv(1) == b"x"
+    else:
+        # Exercise the loopback sequence used by the fallback on older Python.
+        with socket.socket() as listener, socket.socket() as writer:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(1)
+            writer.settimeout(1)
+            writer.connect(listener.getsockname())
+            reader, _ = listener.accept()
+            with reader:
+                reader.settimeout(1)
+                writer.sendall(b"x")
+                assert reader.recv(1) == b"x"
