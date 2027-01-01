@@ -858,3 +858,36 @@ async def test_foundry_text_only_stream_rejects_tools_consistently(route, wire, 
         assert not wire.requests
     finally:
         await info.client.close()
+
+
+@pytest.mark.parametrize("entra", [False, True], ids=["api-key", "entra"])
+async def test_foundry_never_sends_ambient_openai_headers_or_url(route, wire, monkeypatch, entra):
+    monkeypatch.setenv(
+        "OPENAI_CUSTOM_HEADERS",
+        "X-Proxy-Token: fake-proxy-credential\nX-Arbitrary: fake-value\nAccept: ambient-type\n"
+        "Content-Type: ambient-type\nAuthorization: Bearer ambient-token",
+    )
+    monkeypatch.setenv("OPENAI_ORG_ID", "fake-org")
+    monkeypatch.setenv("OPENAI_PROJECT_ID", "fake-project")
+    monkeypatch.setenv("OPENAI_API_KEY", "fake-other-key")
+    monkeypatch.setenv("OPENAI_ADMIN_KEY", "fake-admin-key")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://ambient.example.invalid/v1")
+    config = route if entra else {**route, "api_key": "explicit-key"}
+    expected = "Bearer entra-test" if entra else "Bearer explicit-key"
+    credential = SimpleNamespace(
+        get_token=AsyncMock(return_value=AccessToken("entra-test", int(time.time()) + 1000)),
+        close=AsyncMock(),
+    )
+    monkeypatch.setattr(foundry, "DefaultAzureCredential", lambda: credential)
+    info = foundry.AzureFoundryAdapter.create_provider(config)
+    try:
+        await info.adapter.get_response(info.client, info.model, MESSAGES)
+        [request] = wire.requests
+        assert str(request.url) == route["base_url"] + "/chat/completions"
+        assert request.headers["authorization"] == expected
+        assert {"x-proxy-token", "x-arbitrary", "openai-organization", "openai-project"}.isdisjoint(
+            request.headers,
+        )
+        assert request.headers["accept"] == request.headers["content-type"] == "application/json"
+    finally:
+        await info.client.close()

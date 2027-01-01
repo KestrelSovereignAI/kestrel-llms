@@ -43,10 +43,6 @@ from kestrel_sdk.llm import (
 
 _DEFAULT_ENTRA_AUDIENCE = "https://cognitiveservices.azure.com/.default"
 _ENTRA_AUDIENCES = (_DEFAULT_ENTRA_AUDIENCE, "https://ai.azure.com/.default")
-_AMBIENT_AUTH_HEADERS = frozenset({
-    "authorization", "api-key", "x-api-key", "ocp-apim-subscription-key",
-    "openai-organization", "openai-project",
-})
 _ENDPOINT = re.compile(
     r"https://[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.(?:openai|services\.ai)\.azure\.com/openai/v1/?"
 )
@@ -102,12 +98,10 @@ class _DeepSeekContent:
 
 class _FoundryOpenAI(openai.AsyncOpenAI):
     @property
-    def default_headers(self) -> dict[str, str | openai.Omit]:
-        # The SDK builds per-request bearer auth separately from default headers.
-        return {
-            name: value for name, value in super().default_headers.items()
-            if name.lower() not in _AMBIENT_AUTH_HEADERS
-        }
+    def default_headers(self) -> dict[str, str]:
+        # The SDK merges ambient OpenAI headers into its defaults. Keep the
+        # Foundry defaults independent of that mapping. Bearer auth is separate.
+        return {"Accept": "application/json", "Content-Type": "application/json"}
 
 
 class _FoundryClient:
@@ -298,7 +292,11 @@ class AzureFoundryAdapter(LLMAdapter):
             vendor=cls.provider_name,
             route="api",
             client=_FoundryClient(
-                _FoundryOpenAI(api_key=api_key, base_url=base_url, max_retries=0), credential
+                _FoundryOpenAI(
+                    api_key=api_key, base_url=base_url, max_retries=0,
+                    admin_api_key="", organization="", project="", webhook_secret="",
+                ),
+                credential,
             ),
             adapter=cls(model, family, deployment_type, context_window, capabilities),
             model=model,
