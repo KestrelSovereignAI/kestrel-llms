@@ -701,3 +701,33 @@ async def test_foundry_json_object_mode_advertises_no_typed_output(route, wire):
         assert len(wire.requests) == 1
     finally:
         await info.client.close()
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_foundry_honors_sdk_reasoning_effort(route, wire, streaming, enabled):
+    from kestrel_sdk.llm import RequestOptions
+
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key",
+        "capabilities": {"streaming": True, "reasoning_control": enabled},
+    })
+    async def generate():
+        kwargs = {"request_options": RequestOptions(reasoning_effort="high")}
+        if streaming:
+            return [item async for item in info.adapter.get_streaming_response(
+                info.client, info.model, MESSAGES, **kwargs,
+            )]
+        return await info.adapter.get_response(info.client, info.model, MESSAGES, **kwargs)
+
+    try:
+        if enabled:
+            await generate()
+            [request] = wire.requests
+            assert json.loads(request.content)["reasoning_effort"] == "high"
+        else:
+            with pytest.raises(ValueError, match="Reasoning control is disabled"):
+                await generate()
+            assert not wire.requests
+    finally:
+        await info.client.close()

@@ -33,6 +33,7 @@ from kestrel_sdk.llm import (
     ProviderCapabilities,
     ProviderInfo,
     ReasoningControlMode,
+    RequestOptions,
     StructuredOutputMode,
     ToolCallStarted,
     ToolStreamingMode,
@@ -345,7 +346,11 @@ class AzureFoundryAdapter(LLMAdapter):
             if isinstance(part, dict)
         ):
             raise ValueError("Vision is disabled for this Azure Foundry deployment.")
-        if kwargs.get("reasoning_effort") is not None and not caps.supports_reasoning_control:
+        reasoning_effort = kwargs.get("reasoning_effort")
+        request_options = kwargs.get("request_options")
+        if reasoning_effort is None and isinstance(request_options, RequestOptions):
+            reasoning_effort = request_options.reasoning_effort
+        if reasoning_effort is not None and not caps.supports_reasoning_control:
             raise ValueError("Reasoning control is disabled for this Azure Foundry deployment.")
         options = {
             key: kwargs[key]
@@ -353,6 +358,8 @@ class AzureFoundryAdapter(LLMAdapter):
             if key in kwargs and kwargs[key] is not None
         }
         options["store"] = False
+        if reasoning_effort is not None:
+            options["reasoning_effort"] = reasoning_effort
         return options
 
     async def get_response(
