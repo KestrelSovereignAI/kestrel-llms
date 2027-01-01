@@ -254,6 +254,8 @@ def to_llm_response(
     """
     choice = _single_choice(getattr(response, "choices", None))
     message = choice.message
+    if strict_tool_calls and getattr(message, "function_call", None) is not None:
+        raise LLMProtocolError("OpenAI completion returned unsupported legacy function_call evidence.")
     tool_calls = None
     if getattr(message, "tool_calls", None):
         tool_calls = []
@@ -343,6 +345,8 @@ async def stream_with_tool_calls(
                 continue
             reason = _native_finish_reason(choice)
             delta = choice.delta
+            if strict_tool_calls and getattr(delta, "function_call", None) is not None:
+                raise LLMProtocolError("OpenAI stream returned unsupported legacy function_call evidence.")
             content = getattr(delta, "content", None)
             reasoning = getattr(delta, "reasoning_content", None)
             refusal = getattr(delta, "refusal", None) if capture_refusal else None

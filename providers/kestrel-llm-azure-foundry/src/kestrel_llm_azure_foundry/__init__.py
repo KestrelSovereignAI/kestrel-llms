@@ -450,7 +450,7 @@ class AzureFoundryAdapter(LLMAdapter):
         response_schema = strict_json_schema(response_format) if response_format is not None else None
         async with aclosing(stream_text_only(
             client, model, messages, tools, response_format, passthrough_keys=_PASSTHROUGH,
-            response_schema=response_schema, capture_refusal=response_format is not None,
+            strict_tool_calls=True, response_schema=response_schema, capture_refusal=response_format is not None,
             **self._content_filters(), **options,
         )) as stream:
             async for item in stream:

@@ -999,3 +999,25 @@ async def test_foundry_validates_the_single_schema_generated_for_the_request(rou
         assert schema["properties"]["entries"]["minItems"] == 1
     finally:
         await info.client.close()
+
+
+@pytest.mark.parametrize("method", ["get_response", "get_streaming_response", "get_streaming_response_with_tools"])
+async def test_foundry_rejects_legacy_function_call_evidence_with_stop(route, wire, method):
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key", "capabilities": {"streaming": True},
+    })
+    legacy = {"name": "record", "arguments": "{}"}
+    wire.reply["choices"][0]["message"].update(content="answer", function_call=legacy)
+    wire.frames = [chunk({"content": "answer", "function_call": legacy}, reason="stop")]
+    try:
+        events = []
+        with pytest.raises(LLMProtocolError, match="legacy function_call"):
+            reply = getattr(info.adapter, method)(info.client, info.model, MESSAGES)
+            if method == "get_response":
+                await reply
+            else:
+                async for event in reply:
+                    events.append(event)
+        assert not events
+    finally:
+        await info.client.close()
