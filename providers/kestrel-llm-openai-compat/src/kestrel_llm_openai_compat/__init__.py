@@ -105,17 +105,40 @@ MessageNormalizer = Callable[[List[Dict[str, Any]]], List[Dict[str, Any]]]
 ContentFilter = Callable[[str], str]
 
 
+def _normalize_strict_schema(schema: Dict[str, Any]) -> None:
+    """Close Pydantic object schemas and require every declared property."""
+    schema.pop("default", None)
+    if schema.get("type") == "object":
+        if schema.get("additionalProperties", False) is not False:
+            raise ValueError("Strict JSON Schema does not support arbitrary object properties.")
+        schema["additionalProperties"] = False
+        schema["required"] = list(schema.get("properties", {}))
+    for key in ("properties", "$defs", "definitions"):
+        for child in schema.get(key, {}).values():
+            _normalize_strict_schema(child)
+    if isinstance(schema.get("items"), dict):
+        _normalize_strict_schema(schema["items"])
+    for key in ("anyOf", "allOf", "oneOf", "prefixItems"):
+        for child in schema.get(key, []):
+            _normalize_strict_schema(child)
+
+
 def completion_kwargs(
     format: Optional[str],
     tools: Optional[List[Dict[str, Any]]],
     response_format: Optional[Type[BaseModel]],
     kwargs: Dict[str, Any],
     passthrough_keys: Iterable[str] = STANDARD_COMPLETION_KWARGS,
+    *,
+    strict_schema: bool = False,
 ) -> Dict[str, Any]:
     extra: Dict[str, Any] = {}
     if response_format is not None and issubclass(response_format, BaseModel):
         schema = response_format.model_json_schema()
-        schema["additionalProperties"] = False
+        if strict_schema:
+            _normalize_strict_schema(schema)
+        else:
+            schema["additionalProperties"] = False
         extra["response_format"] = {
             "type": "json_schema",
             "json_schema": {
@@ -252,6 +275,7 @@ async def stream_with_tool_calls(
     *,
     strict_tool_calls: bool = False,
     content_filter: Optional[ContentFilter] = None,
+    strict_schema: bool = False,
     **kwargs: Any,
 ) -> AsyncIterator[Union[str, ToolCallStarted, LLMResponse]]:
     """Stream text and OpenAI-compatible tool calls.
@@ -262,7 +286,9 @@ async def stream_with_tool_calls(
     emits exactly one marker for each call before yielding the final assembled
     ``LLMResponse``.
     """
-    extra = completion_kwargs(None, tools, response_format, kwargs, passthrough_keys=passthrough_keys)
+    extra = completion_kwargs(
+        None, tools, response_format, kwargs, passthrough_keys=passthrough_keys, strict_schema=strict_schema,
+    )
     extra["stream_options"] = {"include_usage": True}
     stream = await client.chat.completions.create(
         model=model, messages=message_normalizer(messages), stream=True, **extra,

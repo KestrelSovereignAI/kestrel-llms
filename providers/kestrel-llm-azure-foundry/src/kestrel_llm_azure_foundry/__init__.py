@@ -199,7 +199,7 @@ def _deployment_capabilities(
         supports_tools=tools,
         supports_streaming=streaming,
         supports_vision=vision,
-        supports_structured_output=structured != StructuredOutputMode.NONE,
+        supports_structured_output=structured == StructuredOutputMode.JSON_SCHEMA,
         supports_reasoning_control=reasoning,
         structured_output_mode=structured,
         tool_streaming_mode=ToolStreamingMode.NATIVE_DELTA if streaming_tools else ToolStreamingMode.NONE,
@@ -335,7 +335,7 @@ class AzureFoundryAdapter(LLMAdapter):
             raise ValueError("Streaming tool calls are disabled for this Azure Foundry deployment.")
         if response_format is not None and caps.structured_output_mode != StructuredOutputMode.JSON_SCHEMA:
             raise ValueError("JSON Schema structured output is disabled for this Azure Foundry deployment.")
-        if format == "json" and not caps.supports_structured_output:
+        if format == "json" and caps.structured_output_mode == StructuredOutputMode.NONE:
             raise ValueError("JSON object structured output is disabled for this Azure Foundry deployment.")
         if not caps.supports_vision and any(
             part.get("type") == "image_url"
@@ -371,7 +371,9 @@ class AzureFoundryAdapter(LLMAdapter):
         response = await client.chat.completions.create(
             model=model,
             messages=normalize_messages(messages),
-            **completion_kwargs(format, tools, response_format, options, passthrough_keys=_PASSTHROUGH),
+            **completion_kwargs(
+                format, tools, response_format, options, passthrough_keys=_PASSTHROUGH, strict_schema=True,
+            ),
         )
         result = to_llm_response(
             response, strict_tool_calls=True, content_filter=self._content_filter(),
@@ -394,7 +396,7 @@ class AzureFoundryAdapter(LLMAdapter):
         )
         async with aclosing(stream_text_only(
             client, model, messages, tools, response_format, passthrough_keys=_PASSTHROUGH,
-            content_filter=self._content_filter(), **options,
+            content_filter=self._content_filter(), strict_schema=True, **options,
         )) as stream:
             async for item in stream:
                 yield item
@@ -415,7 +417,7 @@ class AzureFoundryAdapter(LLMAdapter):
         stream_completion = stream_with_tool_calls if tools else stream_text_only
         async with aclosing(stream_completion(
             client, model, messages, tools, response_format, passthrough_keys=_PASSTHROUGH,
-            content_filter=self._content_filter(), strict_tool_calls=True, **options,
+            content_filter=self._content_filter(), strict_tool_calls=True, strict_schema=True, **options,
         )) as stream:
             async for item in stream:
                 yield item

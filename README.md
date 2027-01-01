@@ -99,7 +99,9 @@ configured `context_window` as the SDK model's `context_limit`.
 Enable capabilities only after verifying them on the deployment. Boolean
 flags `tools`, `streaming`, `streaming_tools`, `vision`, and
 `reasoning_control` default to false. Choose `none` (default), `json_object`,
-or `json_schema` for `structured_output`. The adapter sends `store: false`
+or `json_schema` for `structured_output`. JSON-object mode supports legacy
+`format="json"`. Typed Pydantic requests require JSON Schema mode.
+The adapter sends `store: false`
 on every Chat Completions request. It keeps separate `reasoning_content`
 in the raw response and drops inline DeepSeek `<think>` blocks from
 message content and visible stream chunks.

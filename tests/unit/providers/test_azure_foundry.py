@@ -629,3 +629,75 @@ def test_entra_route_rejects_unapproved_audience(route, monkeypatch):
             **route, "entra_audience": "https://example.invalid/.default",
         })
     credential.assert_not_called()
+
+
+class Detail(BaseModel):
+    note: str | None = None
+    score: int = 0
+
+
+class NestedAnswer(BaseModel):
+    entries: list[Detail]
+    fallback: Detail | None = None
+
+
+def test_foundry_strict_schema_normalization_is_opt_in():
+    from kestrel_llm_openai_compat import completion_kwargs
+
+    legacy = completion_kwargs(None, None, NestedAnswer, {})
+    assert legacy["response_format"]["json_schema"]["schema"] == {
+        **NestedAnswer.model_json_schema(), "additionalProperties": False,
+    }
+
+    class ArbitraryKeys(BaseModel):
+        values: dict[str, int]
+
+    with pytest.raises(ValueError, match="arbitrary object properties"):
+        completion_kwargs(None, None, ArbitraryKeys, {}, strict_schema=True)
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_foundry_strict_schema_closes_nested_objects_and_requires_defaults(route, wire, streaming):
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key",
+        "capabilities": {"structured_output": "json_schema", "streaming": True},
+    })
+    answer = '{"entries":[{"note":null,"score":0}],"fallback":null}'
+    wire.reply["choices"][0]["message"]["content"] = answer
+    wire.frames = [chunk({"content": answer}), chunk({}, reason="stop")]
+    try:
+        if streaming:
+            _ = [item async for item in info.adapter.get_streaming_response(
+                info.client, info.model, MESSAGES, response_format=NestedAnswer,
+            )]
+        else:
+            await info.adapter.get_response(info.client, info.model, MESSAGES, response_format=NestedAnswer)
+        [request] = wire.requests
+        schema = json.loads(request.content)["response_format"]["json_schema"]["schema"]
+        assert schema["additionalProperties"] is False
+        assert schema["required"] == ["entries", "fallback"]
+        assert "default" not in schema["properties"]["fallback"]
+        detail = schema["$defs"]["Detail"]
+        assert detail["additionalProperties"] is False
+        assert detail["required"] == ["note", "score"]
+        assert all("default" not in field for field in detail["properties"].values())
+        assert {"type": "null"} in detail["properties"]["note"]["anyOf"]
+    finally:
+        await info.client.close()
+
+
+async def test_foundry_json_object_mode_advertises_no_typed_output(route, wire):
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key", "capabilities": {"structured_output": "json_object"},
+    })
+    try:
+        assert info.capabilities.structured_output_mode == StructuredOutputMode.JSON_OBJECT
+        assert info.capabilities.supports_structured_output is False
+        await info.adapter.get_response(info.client, info.model, MESSAGES, format="json")
+        [request] = wire.requests
+        assert json.loads(request.content)["response_format"] == {"type": "json_object"}
+        with pytest.raises(ValueError, match="JSON Schema structured output"):
+            await info.adapter.get_response(info.client, info.model, MESSAGES, response_format=Answer)
+        assert len(wire.requests) == 1
+    finally:
+        await info.client.close()

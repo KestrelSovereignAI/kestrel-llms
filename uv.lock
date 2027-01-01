@@ -908,7 +908,7 @@ requires-dist = [
 
 [[package]]
 name = "kestrel-llm-openai-compat"
-version = "0.2.1"
+version = "0.2.2"
 source = { editable = "providers/kestrel-llm-openai-compat" }
 dependencies = [
     { name = "kestrel-sovereign-sdk" },

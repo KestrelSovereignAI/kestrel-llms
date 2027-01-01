@@ -63,7 +63,7 @@ def test_provider_metadata_preserves_its_entry_point_and_tested_native_floor(pro
         assert "0.3.0" not in deps["kestrel-llm-openai-compat"].specifier
         if provider == "azure-foundry":
             requires_floor(deps["azure-identity"], "1.27.1")
-            requires_floor(deps["kestrel-llm-openai-compat"], "0.2.1")
+            requires_floor(deps["kestrel-llm-openai-compat"], "0.2.2")
     elif provider == "vertex":
         requires_floor(deps["google-genai"], "2.34.0")
         requires_floor(deps["httpx2"], "2.16.0")
