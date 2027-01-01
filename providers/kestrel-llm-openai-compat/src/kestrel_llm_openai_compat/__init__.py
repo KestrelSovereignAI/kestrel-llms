@@ -410,6 +410,11 @@ async def stream_with_tool_calls(
     )
 
 
+def reject_tools_in_text_stream(tools: Optional[List[Dict[str, Any]]]) -> None:
+    if tools:
+        raise LLMProtocolError("Plain streaming does not accept tools; use the with-tools method.")
+
+
 async def stream_text_only(
     client: Any,
     model: str,
@@ -423,8 +428,7 @@ async def stream_text_only(
     **kwargs: Any,
 ) -> AsyncIterator[Union[str, LLMResponse]]:
     """Project the canonical stream without accepting any tool evidence."""
-    if tools:
-        raise LLMProtocolError("Plain streaming does not accept tools; use the with-tools method.")
+    reject_tools_in_text_stream(tools)
     async with aclosing(stream_with_tool_calls(
         client, model, messages, None, response_format,
         passthrough_keys=passthrough_keys, message_normalizer=message_normalizer,

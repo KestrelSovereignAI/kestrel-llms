@@ -21,6 +21,7 @@ from kestrel_llm_openai_compat import (
     STANDARD_COMPLETION_KWARGS,
     completion_kwargs,
     normalize_messages,
+    reject_tools_in_text_stream,
     stream_text_only,
     stream_with_tool_calls,
     to_llm_response,
@@ -423,6 +424,7 @@ class AzureFoundryAdapter(LLMAdapter):
         response_format: type[BaseModel] | None = None,
         **kwargs: Any,
     ) -> AsyncIterator[str | LLMResponse]:
+        reject_tools_in_text_stream(tools)
         options = self._request_options(
             model, messages, tools, None, response_format, kwargs, streaming=True,
         )

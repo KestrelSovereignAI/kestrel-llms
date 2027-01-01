@@ -844,3 +844,17 @@ async def test_finite_tool_argument_check_is_opt_in(tool_route, wire):
     reply_with_tools(wire, tool_call('{"value":-1e300}'))
     result = await info.adapter.get_response(info.client, info.model, MESSAGES, tools=[TOOL])
     assert result.tool_calls[0].arguments == {"value": -1e300}
+
+
+@pytest.mark.parametrize("tools_enabled", [False, True])
+async def test_foundry_text_only_stream_rejects_tools_consistently(route, wire, tools_enabled):
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key",
+        "capabilities": {"streaming": True, "tools": tools_enabled},
+    })
+    try:
+        with pytest.raises(LLMProtocolError, match="does not accept tools"):
+            await anext(info.adapter.get_streaming_response(info.client, info.model, MESSAGES, tools=[TOOL]))
+        assert not wire.requests
+    finally:
+        await info.client.close()
