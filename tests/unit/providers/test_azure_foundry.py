@@ -1111,3 +1111,41 @@ async def test_foundry_keeps_pydantic_json_mode_after_strict_decoding(route, wir
             await info.adapter.get_response(info.client, info.model, MESSAGES, response_format=EnumAnswer)
     finally:
         await info.client.close()
+
+
+@pytest.mark.parametrize(("parts", "reason", "typed", "expected"), [
+    ([" <think>hidden</think>answer"], "stop", False, "answer"),
+    (["\n<think>hidden</think>answer"], "stop", False, "answer"),
+    (["\r\n<think>hidden</think>answer"], "stop", False, "answer"),
+    ([" ", "\r", "\n<th", "ink>hidden</th", "ink>answer"], "stop", False, "answer"),
+    ([" <think>hidden</think> \nanswer"], "stop", False, " \nanswer"),
+    ([" ", "\r\n", " <not-think> answer <think>literal</think>"], "stop", False,
+     " \r\n <not-think> answer <think>literal</think>"),
+    ([" ", "<th", "ere> answer"], "stop", False, " <there> answer"),
+    ([" ", "\n", "\r\n"], "stop", False, " \n\r\n"),
+    ([" ", "\n", "\r\n"], "length", False, None),
+    ([" ", "<th"], "stop", False, " <th"),
+    ([" ", "<th"], "length", False, None),
+    ([" ", "<th"], None, False, None),
+    (["\n", " <think>hidden</think>", '{"status":"ok"}'], "stop", True, '{"status":"ok"}'),
+])
+async def test_deepseek_classifies_first_non_whitespace_text(route, wire, parts, reason, typed, expected):
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key",
+        "capabilities": {"streaming": True, "structured_output": "json_schema"},
+    })
+    wire.reply["choices"][0]["message"]["content"] = "".join(parts)
+    wire.reply["choices"][0]["finish_reason"] = reason
+    wire.frames = [*(chunk({"content": part}) for part in parts), chunk({}, reason=reason)]
+    options = {"response_format": Answer} if typed else {}
+    try:
+        response = await info.adapter.get_response(info.client, info.model, MESSAGES, **options)
+        events = [item async for item in info.adapter.get_streaming_response(
+            info.client, info.model, MESSAGES, **options,
+        )]
+        assert response.content == expected
+        assert "".join(events[:-1]) == (expected or "")
+        assert events[-1].content == expected
+        assert response.stop_reason == events[-1].stop_reason == reason
+    finally:
+        await info.client.close()

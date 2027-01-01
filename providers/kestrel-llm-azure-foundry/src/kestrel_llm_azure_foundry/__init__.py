@@ -66,7 +66,18 @@ _THINK_TAG = re.compile(r"</?think>")
 
 
 class _DeepSeekContent:
-    """Drop a leading thinking block, including tags split across chunks."""
+    """Classify DeepSeek output at its first non-whitespace character.
+
+    While undecided, buffer leading whitespace and any prefix of `<think>`.
+    If a reasoning block starts there, drop the whitespace and the block.
+    Otherwise emit the buffered text verbatim. Once the answer begins, emit
+    all of its text verbatim, including any later tags.
+
+    A normal `stop` flushes an undecided whitespace-only or tag-prefix
+    buffer as literal text. Truncation, other finish reasons, and a missing
+    finish reason leave that buffer unreported. An open reasoning block
+    remains hidden even on a normal stop.
+    """
 
     def __init__(self) -> None:
         self._depth = 0
@@ -80,14 +91,15 @@ class _DeepSeekContent:
         self._pending = ""
         if not self._depth:
             opening_tag = _THINK_TAGS[0]
-            if not text.startswith(opening_tag):
-                if opening_tag.startswith(text):
+            candidate = text.lstrip()
+            if not candidate.startswith(opening_tag):
+                if opening_tag.startswith(candidate):
                     self._pending = text
                     return ""
                 self._reading_answer = True
                 return text
             self._depth = 1
-            text = text[len(opening_tag):]
+            text = candidate[len(opening_tag):]
 
         start = 0
         for tag in _THINK_TAG.finditer(text):
