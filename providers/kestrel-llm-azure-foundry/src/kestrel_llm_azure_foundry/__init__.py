@@ -6,7 +6,7 @@ import json
 import os
 import re
 from contextlib import aclosing
-from typing import Any, AsyncIterator, Awaitable, Callable
+from typing import Any, AsyncIterator, Awaitable, Callable, cast
 
 import openai
 from azure.core.credentials_async import AsyncTokenCredential
@@ -25,7 +25,6 @@ from kestrel_llm_openai_compat import (
     completion_kwargs,
     normalize_messages,
     reject_tools_in_text_stream,
-    stream_text_only,
     stream_with_tool_calls,
     strict_json_loads,
     strict_json_schema,
@@ -241,17 +240,55 @@ def _deployment_capabilities(
     )
 
 
-def _validate_typed_response(
-    result: LLMResponse, response_format: type[BaseModel] | None, response_schema: dict[str, Any] | None,
+class AzureFoundryRefusalError(LLMProtocolError):
+    """Carry the native refusal separately from the content-free error message."""
+
+    def __init__(self, refusal: str, stop_reason: str | None) -> None:
+        super().__init__("Azure Foundry refused to produce a completion.")
+        self.refusal = refusal
+        self.stop_reason = stop_reason
+
+
+def _check_terminal_completion(
+    result: LLMResponse,
+    *,
+    tools_requested: bool,
+    response_format: type[BaseModel] | None,
+    response_schema: dict[str, Any] | None,
 ) -> None:
-    if response_format is None or response_schema is None or result.stop_reason != "stop" or result.has_tool_calls:
-        return
+    """Decide whether an assembled completion can be returned.
+
+    Finish reason   | Evidence                           | Result
+    --------------- | ---------------------------------- | -----------------------
+    Any             | Native refusal                     | Raise with refusal
+    function_call   | Any                                | Reject legacy evidence
+    tool_calls      | Requested and assembled calls      | Return the tool turn
+    tool_calls      | Missing or unsolicited calls       | Reject the completion
+    Other or absent | Assembled calls                    | Reject the completion
+    stop            | Typed answer, no calls or refusal  | Validate schema and model
+    Any remaining   | No calls or refusal                | Preserve native finish
+
+    The strict wire assembler rejects legacy `function_call` fields before
+    assembly. Refusals and legacy evidence take priority over answer handling.
+    """
     raw = result.raw
     refusal = raw.get("refusal") if isinstance(raw, dict) else (
         getattr(raw.choices[0].message, "refusal", None) if raw is not None else None
     )
     if refusal:
-        raise LLMProtocolError("Azure Foundry refused to produce the requested typed response.")
+        raise AzureFoundryRefusalError(refusal, result.stop_reason)
+    if result.stop_reason == "function_call":
+        raise LLMProtocolError("Azure Foundry returned an unsupported legacy function_call finish reason.")
+    if result.has_tool_calls and not tools_requested:
+        raise LLMProtocolError("Azure Foundry returned tool evidence without a tool request.")
+    if result.stop_reason == "tool_calls":
+        if not result.has_tool_calls:
+            raise LLMProtocolError("Azure Foundry returned tool_calls finish evidence without assembled calls.")
+        return
+    if result.has_tool_calls:
+        raise LLMProtocolError("Azure Foundry returned calls without a tool_calls finish reason.")
+    if response_format is None or response_schema is None or result.stop_reason != "stop":
+        return
     if result.content is None:
         raise LLMProtocolError("Azure Foundry returned no content for a typed response.")
     try:
@@ -450,10 +487,39 @@ class AzureFoundryAdapter(LLMAdapter):
         result = to_llm_response(
             response, strict_tool_calls=True, **self._content_filters(),
         )
-        if not tools and (result.has_tool_calls or result.stop_reason in {"tool_calls", "function_call"}):
-            raise LLMProtocolError("Azure Foundry returned tool evidence without a tool request.")
-        _validate_typed_response(result, response_format, response_schema)
+        _check_terminal_completion(
+            result, tools_requested=bool(tools), response_format=response_format, response_schema=response_schema,
+        )
         return result
+
+    async def _stream_completion(
+        self,
+        client: _FoundryClient,
+        model: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        response_format: type[BaseModel] | None,
+        kwargs: dict[str, Any],
+    ) -> AsyncIterator[str | ToolCallStarted | LLMResponse]:
+        options = self._request_options(
+            model, messages, tools, None, response_format, kwargs, streaming=True,
+        )
+        response_schema = strict_json_schema(response_format) if response_format is not None else None
+        async with aclosing(stream_with_tool_calls(
+            client, model, messages, tools, response_format, passthrough_keys=_PASSTHROUGH,
+            strict_tool_calls=True, response_schema=response_schema, capture_refusal=True,
+            **self._content_filters(), **options,
+        )) as stream:
+            async for item in stream:
+                if isinstance(item, LLMResponse):
+                    _check_terminal_completion(
+                        item, tools_requested=bool(tools), response_format=response_format,
+                        response_schema=response_schema,
+                    )
+                elif isinstance(item, ToolCallStarted) and not tools:
+                    # Report unsolicited calls at the same terminal check as other paths.
+                    continue
+                yield item
 
     async def get_streaming_response(
         self,
@@ -465,19 +531,9 @@ class AzureFoundryAdapter(LLMAdapter):
         **kwargs: Any,
     ) -> AsyncIterator[str | LLMResponse]:
         reject_tools_in_text_stream(tools)
-        options = self._request_options(
-            model, messages, tools, None, response_format, kwargs, streaming=True,
-        )
-        response_schema = strict_json_schema(response_format) if response_format is not None else None
-        async with aclosing(stream_text_only(
-            client, model, messages, tools, response_format, passthrough_keys=_PASSTHROUGH,
-            strict_tool_calls=True, response_schema=response_schema, capture_refusal=response_format is not None,
-            **self._content_filters(), **options,
-        )) as stream:
+        async with aclosing(self._stream_completion(client, model, messages, None, response_format, kwargs)) as stream:
             async for item in stream:
-                if isinstance(item, LLMResponse):
-                    _validate_typed_response(item, response_format, response_schema)
-                yield item
+                yield cast(str | LLMResponse, item)
 
     async def get_streaming_response_with_tools(
         self,
@@ -500,17 +556,6 @@ class AzureFoundryAdapter(LLMAdapter):
             yield response
             return
 
-        options = self._request_options(
-            model, messages, tools, None, response_format, kwargs, streaming=True,
-        )
-        response_schema = strict_json_schema(response_format) if response_format is not None else None
-        stream_completion = stream_with_tool_calls if tools else stream_text_only
-        async with aclosing(stream_completion(
-            client, model, messages, tools, response_format, passthrough_keys=_PASSTHROUGH,
-            strict_tool_calls=True, response_schema=response_schema, capture_refusal=response_format is not None,
-            **self._content_filters(), **options,
-        )) as stream:
+        async with aclosing(self._stream_completion(client, model, messages, tools, response_format, kwargs)) as stream:
             async for item in stream:
-                if isinstance(item, LLMResponse):
-                    _validate_typed_response(item, response_format, response_schema)
                 yield item

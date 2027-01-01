@@ -528,7 +528,7 @@ async def test_unsolicited_tool_calls_are_refused(tool_route, wire):
     with pytest.raises(LLMProtocolError, match="without a tool request"):
         await info.adapter.get_response(info.client, info.model, MESSAGES)
     for method in (info.adapter.get_streaming_response, info.adapter.get_streaming_response_with_tools):
-        with pytest.raises(LLMProtocolError, match="unexpected tool evidence"):
+        with pytest.raises(LLMProtocolError, match="without a tool request"):
             await anext(method(info.client, info.model, MESSAGES))
 
 
@@ -1220,3 +1220,110 @@ def test_foundry_uses_the_next_compat_patch_release():
         for requirement in map(Requirement, requires("kestrel-llm-azure-foundry") or [])
     }
     assert str(dependencies["kestrel-llm-openai-compat"].specifier) == "<0.3,>=0.2.1"
+
+
+_CONTRACT_PATHS = [
+    ("nonstream-text", "get_response", False, False),
+    ("nonstream-tools", "get_response", True, False),
+    ("text-stream", "get_streaming_response", False, False),
+    ("tool-stream", "get_streaming_response_with_tools", True, True),
+    ("tool-stream-without-tools", "get_streaming_response_with_tools", False, False),
+    ("tool-handoff", "get_streaming_response_with_tools", True, False),
+]
+
+
+@pytest.mark.parametrize(("_path", "method", "request_tools", "native_tools"), _CONTRACT_PATHS,
+                         ids=[path[0] for path in _CONTRACT_PATHS])
+@pytest.mark.parametrize("typed", [False, True], ids=["untyped", "typed"])
+@pytest.mark.parametrize(("reason", "evidence"), [
+    ("tool_calls", "call"),
+    ("tool_calls", "empty"),
+    ("stop", "call"),
+    ("length", "call"),
+    (None, "call"),
+    ("function_call", "empty"),
+    ("stop", "legacy"),
+    ("stop", "refusal"),
+    ("length", "refusal"),
+    ("stop", "answer"),
+    ("stop", "empty"),
+    ("stop", "invalid_answer"),
+    ("length", "invalid_answer"),
+    ("content_filter", "empty"),
+    (None, "empty"),
+], ids=[
+    "tool-finish-with-call", "tool-finish-without-call", "stop-with-call", "length-with-call",
+    "missing-finish-with-call", "legacy-finish", "legacy-field", "stop-refusal", "length-refusal",
+    "answer", "empty-stop", "invalid-answer", "truncation", "filtered", "missing-finish",
+])
+async def test_foundry_terminal_completion_contract(
+    route, wire, _path, method, request_tools, native_tools, typed, reason, evidence,
+):
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key",
+        "capabilities": {
+            "tools": True, "streaming": True, "streaming_tools": native_tools,
+            "structured_output": "json_schema",
+        },
+    })
+    choice = wire.reply["choices"][0]
+    choice["finish_reason"] = reason
+    choice["message"]["content"] = None
+    delta = {}
+    if evidence == "call":
+        call = tool_call("{}")
+        choice["message"]["tool_calls"] = [call]
+        delta["tool_calls"] = [{"index": 0, **call}]
+    elif evidence == "legacy":
+        call = {"name": "record", "arguments": "{}"}
+        choice["message"]["function_call"] = delta["function_call"] = call
+    elif evidence == "refusal":
+        choice["message"]["refusal"] = "test refusal details"
+        wire.frames = [chunk({"refusal": "test refusal "}), chunk({"refusal": "details"}, reason=reason)]
+    elif evidence in {"answer", "invalid_answer"}:
+        content = '{"status":"ok"}' if evidence == "answer" else '{"status":'
+        choice["message"]["content"] = delta["content"] = content
+    if wire.frames is None:
+        wire.frames = [chunk(delta, reason=reason)]
+
+    invalid = (
+        reason == "function_call"
+        or evidence in {"legacy", "refusal"}
+        or (reason == "tool_calls") != (evidence == "call")
+        or (evidence == "call" and not request_tools)
+        or (typed and reason == "stop" and evidence in {"empty", "invalid_answer"})
+    )
+    events = []
+
+    async def complete():
+        options = {"tools": [TOOL]} if request_tools else {}
+        reply = getattr(info.adapter, method)(
+            info.client, info.model, MESSAGES, response_format=Answer if typed else None, **options,
+        )
+        if method == "get_response":
+            return await reply
+        async for event in reply:
+            events.append(event)
+        return events[-1]
+
+    try:
+        if invalid:
+            with pytest.raises(LLMProtocolError) as caught:
+                await complete()
+            if evidence == "refusal":
+                assert isinstance(caught.value, foundry.AzureFoundryRefusalError)
+                assert caught.value.refusal == "test refusal details"
+                assert caught.value.stop_reason == reason
+            assert not any(isinstance(event, LLMResponse) for event in events)
+            if not request_tools:
+                assert not any(isinstance(event, ToolCallStarted) for event in events)
+        else:
+            reply = await complete()
+            assert reply.stop_reason == reason
+            assert reply.has_tool_calls == (evidence == "call")
+        [request] = wire.requests
+        assert json.loads(request.content).get("stream", False) is (_path not in {
+            "nonstream-text", "nonstream-tools", "tool-handoff",
+        })
+    finally:
+        await info.client.close()
