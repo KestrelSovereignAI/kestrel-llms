@@ -133,7 +133,7 @@ async def test_installed_entry_points_load_and_build_their_native_clients(monkey
             config = {"region": "us-east-1", "aws_access_key_id": "owned-access", "aws_secret_access_key": "owned-secret"}
         if provider == "azure-foundry":
             config.update(
-                base_url="https://owned-resource.openai.azure.com/openai/v1/",
+                base_url="https://kestrel-unit-no-such-resource.openai.azure.com/openai/v1/",
                 model="owned-deployment",
                 deployment_model="gpt-5-mini",
                 deployment_type="Standard",

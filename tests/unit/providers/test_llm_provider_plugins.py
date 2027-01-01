@@ -490,7 +490,7 @@ async def compatible_adapter(request):
     adapter_type = getattr(__import__(module_name), class_name)
     if module_name == "kestrel_llm_azure_foundry":
         info = adapter_type.create_provider({
-            "base_url": "https://owned-resource.openai.azure.com/openai/v1/",
+            "base_url": "https://kestrel-unit-no-such-resource.openai.azure.com/openai/v1/",
             "api_key": "owned-key",
             "model": "model",
             "deployment_model": "DeepSeek-V4-Flash",

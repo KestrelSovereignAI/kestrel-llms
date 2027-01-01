@@ -1,10 +1,13 @@
 """Verify Azure Foundry auth and Chat Completions on the real SDK request path."""
 
 import json
+import socket
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call
 
+import aiohttp
+import httpx
 import httpx2
 import pytest
 from azure.core.credentials import AccessToken
@@ -27,12 +30,56 @@ class Answer(BaseModel):
 
 MESSAGES = [{"role": "user", "content": "Status?"}]
 TOOL = {"type": "function", "function": {"name": "record"}}
+TEST_RESOURCE = "kestrel-unit-no-such-resource"
+
+
+@pytest.fixture(autouse=True)
+def block_real_foundry_network(monkeypatch):
+    def block_http(*args, **kwargs):
+        pytest.fail("Foundry unit test blocked real outbound HTTP. Install a mock transport.")
+
+    async def block_async_http(*args, **kwargs):
+        block_http()
+
+    for library in (httpx, httpx2):
+        monkeypatch.setattr(library.HTTPTransport, "handle_request", block_http)
+        monkeypatch.setattr(library.AsyncHTTPTransport, "handle_async_request", block_async_http)
+    monkeypatch.setattr(aiohttp.BaseConnector, "connect", block_async_http)
+
+    # Keep a lower-level barrier if a test changes the default transport path.
+    def block_socket(*args, **kwargs):
+        pytest.fail("Foundry unit test blocked a real socket or DNS operation.")
+
+    for method in ("getaddrinfo", "gethostbyname", "gethostbyname_ex"):
+        monkeypatch.setattr(socket, method, block_socket)
+    for method in ("connect", "connect_ex", "sendto"):
+        monkeypatch.setattr(socket.socket, method, block_socket)
+
+
+@pytest.mark.parametrize("client_library", [httpx, httpx2], ids=["httpx", "httpx2"])
+def test_foundry_network_guard_blocks_sync_httpx(client_library):
+    with client_library.Client(trust_env=False) as client:
+        with pytest.raises(pytest.fail.Exception, match="blocked real outbound HTTP"):
+            client.get("http://unmocked.example.invalid/")
+
+
+@pytest.mark.parametrize("client_library", [httpx, httpx2], ids=["httpx", "httpx2"])
+async def test_foundry_network_guard_blocks_async_httpx(client_library):
+    async with client_library.AsyncClient(trust_env=False) as client:
+        with pytest.raises(pytest.fail.Exception, match="blocked real outbound HTTP"):
+            await client.get("http://unmocked.example.invalid/")
+
+
+async def test_foundry_network_guard_blocks_aiohttp():
+    async with aiohttp.ClientSession(trust_env=False) as client:
+        with pytest.raises(pytest.fail.Exception, match="blocked real outbound HTTP"):
+            await client.get("http://unmocked.example.invalid/")
 
 
 @pytest.fixture
 def route():
     return {
-        "base_url": "https://owned-resource.openai.azure.com/openai/v1",
+        "base_url": f"https://{TEST_RESOURCE}.openai.azure.com/openai/v1",
         "model": "custom-alias",
         "deployment_model": "DeepSeek-V4-Flash",
         "deployment_type": "DataZoneStandard",
@@ -359,7 +406,7 @@ async def test_disabled_capabilities_and_storage_are_rejected_before_io(route, w
 ])
 async def test_v1_wire_shape_uses_deployment_alias(route, wire, deployed_model, host, family, mode):
     info = foundry.AzureFoundryAdapter.create_provider({
-        **route, "base_url": f"https://owned-resource.{host}/openai/v1/",
+        **route, "base_url": f"https://{TEST_RESOURCE}.{host}/openai/v1/",
         "deployment_model": deployed_model, "model_family": "ignored",
         "api_key": "explicit-key", "capabilities": {"structured_output": mode},
     })
@@ -369,7 +416,7 @@ async def test_v1_wire_shape_uses_deployment_alias(route, wire, deployed_model, 
         kwargs = {"format": "json"} if mode == "json_object" else {}
         await info.adapter.get_response(info.client, info.model, MESSAGES, max_tokens=128, **kwargs)
         [request] = wire.requests
-        assert request.url.host == f"owned-resource.{host}"
+        assert request.url.host == f"{TEST_RESOURCE}.{host}"
         assert request.url.path == "/openai/v1/chat/completions"
         assert not request.url.query
         expected = {
@@ -1367,7 +1414,7 @@ async def test_foundry_never_follows_completion_redirects(route, monkeypatch, st
             else:
                 _ = [event async for event in result]
         [request] = requests
-        assert request.url.host == "owned-resource.openai.azure.com"
+        assert request.url.host == f"{TEST_RESOURCE}.openai.azure.com"
     finally:
         await info.client.close()
 
