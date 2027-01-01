@@ -1,0 +1,398 @@
+"""Stateless Chat Completions on an Azure AI Foundry deployment."""
+
+from __future__ import annotations
+
+import os
+import re
+from contextlib import aclosing
+from typing import Any, AsyncIterator, Awaitable, Callable
+
+import openai
+from azure.core.credentials_async import AsyncTokenCredential
+from azure.core.exceptions import ClientAuthenticationError
+from azure.identity.aio import (
+    DefaultAzureCredential,
+    ManagedIdentityCredential,
+    get_bearer_token_provider,
+)
+from pydantic import BaseModel
+
+from kestrel_llm_openai_compat import (
+    STANDARD_COMPLETION_KWARGS,
+    completion_kwargs,
+    normalize_messages,
+    stream_text_only,
+    stream_with_tool_calls,
+    to_llm_response,
+)
+from kestrel_sdk.llm import (
+    LLMAdapter,
+    LLMProtocolError,
+    LLMResponse,
+    ModelInfo,
+    ProviderCapabilities,
+    ProviderInfo,
+    ReasoningControlMode,
+    StructuredOutputMode,
+    ToolCallStarted,
+    ToolStreamingMode,
+    VisionInputMode,
+)
+
+_ENTRA_SCOPE = "https://cognitiveservices.azure.com/.default"
+_ENDPOINT = re.compile(
+    r"https://[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.(?:openai|services\.ai)\.azure\.com/openai/v1/?"
+)
+_DEPLOYMENT_TYPES = ("Standard", "DataZoneStandard", "GlobalStandard")
+_BOOLEAN_CAPABILITIES = ("tools", "streaming", "streaming_tools", "vision", "reasoning_control")
+_STRUCTURED_MODES = (
+    StructuredOutputMode.NONE, StructuredOutputMode.JSON_OBJECT, StructuredOutputMode.JSON_SCHEMA,
+)
+_PASSTHROUGH = (
+    *(key for key in STANDARD_COMPLETION_KWARGS if key != "extra_body"),
+    "reasoning_effort",
+    "store",
+)
+_THINK_TAGS = ("<think>", "</think>")
+_THINK_TAG = re.compile(r"</?think>")
+
+
+class _DeepSeekContent:
+    """Drop inline thinking while holding back tags that span stream chunks."""
+
+    def __init__(self) -> None:
+        self._depth = 0
+        self._pending = ""
+
+    def feed(self, text: str) -> str:
+        text = self._pending + text
+        visible = []
+        start = 0
+        for tag in _THINK_TAG.finditer(text):
+            if not self._depth:
+                visible.append(text[start:tag.start()])
+            if tag[0] == "<think>":
+                self._depth += 1
+            elif self._depth:
+                self._depth -= 1
+            start = tag.end()
+        tail = text[start:]
+        # Only an unfinished tag needs to survive into the next chunk.
+        offset = tail.rfind("<")
+        if offset >= 0 and any(tag.startswith(tail[offset:]) for tag in _THINK_TAGS):
+            self._pending = tail[offset:]
+            tail = tail[:offset]
+        else:
+            self._pending = ""
+        if not self._depth:
+            visible.append(tail)
+        return "".join(visible)
+
+
+class _FoundryClient:
+    """Own the OpenAI client and its optional Azure Identity transport."""
+
+    def __init__(
+        self, client: openai.AsyncOpenAI, credential: AsyncTokenCredential | None
+    ) -> None:
+        self._client = client
+        self._credential = credential
+
+    @property
+    def chat(self):
+        return self._client.chat
+
+    async def close(self) -> None:
+        try:
+            await self._client.close()
+        finally:
+            if self._credential is not None:
+                await self._credential.close()
+
+
+def _get_api_key(config: dict[str, Any]) -> str | None:
+    inline = "api_key" in config
+    from_env = "api_key_env" in config
+    if inline and from_env:
+        raise ValueError("Set only one of api_key and api_key_env for Azure Foundry.")
+    if from_env:
+        name = config["api_key_env"]
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            raise ValueError("Azure Foundry api_key_env must name an environment variable.")
+        key = os.environ.get(name)
+        if not key or not key.strip():
+            raise ValueError(f"Azure Foundry requires a key in {name}.")
+        return key
+    if inline:
+        key = config["api_key"]
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("Azure Foundry api_key must be a non-empty key.")
+        return key
+    return None
+
+
+def _entra_token_provider(credential: AsyncTokenCredential) -> Callable[[], Awaitable[str]]:
+    get_token = get_bearer_token_provider(credential, _ENTRA_SCOPE)
+
+    async def token() -> str:
+        try:
+            value = await get_token()
+        except ClientAuthenticationError:
+            raise ClientAuthenticationError(
+                "Azure Foundry could not acquire a Microsoft Entra token. "
+                "Check the configured managed identity or default Azure credentials."
+            ) from None
+        if not value.strip():
+            raise ClientAuthenticationError("Azure Foundry received an empty Microsoft Entra token.")
+        return value
+
+    return token
+
+
+def _model_family(config: dict[str, Any]) -> str:
+    deployed_model = config.get("deployment_model")
+    if isinstance(deployed_model, str):
+        model = deployed_model.casefold()
+        if re.fullmatch(r"gpt-[a-z0-9._-]+", model):
+            return "gpt"
+        if model in {"deepseek-v4-flash", "deepseek-v4-pro"}:
+            return "deepseek"
+    raise ValueError("Azure Foundry deployment_model must be gpt-*, DeepSeek-V4-Flash, or DeepSeek-V4-Pro.")
+
+
+def _deployment_capabilities(
+    config: dict[str, Any], deployment_type: str,
+) -> ProviderCapabilities:
+    declared = config.get("capabilities", {})
+    if not isinstance(declared, dict) or any(
+        name != "structured_output" and (name not in _BOOLEAN_CAPABILITIES or type(value) is not bool)
+        for name, value in declared.items()
+    ):
+        raise ValueError("Azure Foundry capabilities require supported names and boolean flags.")
+    mode = declared.get("structured_output", "none")
+    if mode not in _STRUCTURED_MODES:
+        raise ValueError("Azure Foundry structured_output must be none, json_object, or json_schema.")
+    structured = StructuredOutputMode(mode)
+    tools, streaming, streaming_tools, vision, reasoning = (
+        declared.get(name, False) for name in _BOOLEAN_CAPABILITIES
+    )
+    if streaming_tools and not (tools and streaming):
+        raise ValueError("Azure Foundry streaming_tools requires both tools and streaming.")
+    return ProviderCapabilities(
+        supports_tools=tools,
+        supports_streaming=streaming,
+        supports_vision=vision,
+        supports_structured_output=structured != StructuredOutputMode.NONE,
+        supports_reasoning_control=reasoning,
+        structured_output_mode=structured,
+        tool_streaming_mode=ToolStreamingMode.NATIVE_DELTA if streaming_tools else ToolStreamingMode.NONE,
+        vision_input_mode=VisionInputMode.OPENAI_IMAGE_URL if vision else VisionInputMode.NONE,
+        reasoning_control_mode=ReasoningControlMode.EFFORT if reasoning else ReasoningControlMode.NONE,
+        notes=(f"Azure Foundry deployment type: {deployment_type}",),
+    )
+
+
+class AzureFoundryAdapter(LLMAdapter):
+    provider_name = "azure_foundry"
+
+    def __init__(
+        self,
+        model: str,
+        model_family: str,
+        deployment_type: str,
+        context_window: int,
+        capabilities: ProviderCapabilities,
+    ) -> None:
+        self.model = model
+        self.model_family = model_family
+        self.deployment_type = deployment_type
+        self.context_window = context_window
+        self._capabilities = capabilities
+
+    @classmethod
+    def create_provider(cls, config: dict[str, Any]) -> ProviderInfo:
+        base_url = config.get("base_url")
+        if not isinstance(base_url, str) or not _ENDPOINT.fullmatch(base_url):
+            raise ValueError(
+                "Azure Foundry base_url must use the resource's openai.azure.com or "
+                "services.ai.azure.com HTTPS host and the /openai/v1/ path."
+            )
+        base_url = base_url.rstrip("/") + "/"
+        model = config.get("model")
+        if not isinstance(model, str) or not model or model.casefold() == "auto" or model.strip() != model:
+            raise ValueError("Azure Foundry model must name a specific deployment.")
+        family = _model_family(config)
+        deployment_type = config.get("deployment_type")
+        if deployment_type not in _DEPLOYMENT_TYPES:
+            raise ValueError(
+                "Azure Foundry deployment_type must be Standard, DataZoneStandard, or GlobalStandard."
+            )
+
+        context_window = config.get("context_window")
+        if type(context_window) is not int or context_window <= 0:
+            raise ValueError("Azure Foundry context_window must be a positive token count.")
+        capabilities = _deployment_capabilities(config, deployment_type)
+
+        credential = None
+        api_key = _get_api_key(config)
+        client_id = config.get("managed_identity_client_id")
+        if client_id is not None and (not isinstance(client_id, str) or not client_id.strip()):
+            raise ValueError("Azure Foundry managed_identity_client_id must be a non-empty client ID.")
+        if api_key is not None and client_id is not None:
+            raise ValueError("Configure either an Azure Foundry API key or a managed identity client ID.")
+        if api_key is None:
+            if client_id or os.environ.get("CONTAINER_APP_NAME"):
+                credential = ManagedIdentityCredential(client_id=client_id)
+            else:
+                credential = DefaultAzureCredential()
+            api_key = _entra_token_provider(credential)
+
+        return ProviderInfo(
+            name=f"{cls.provider_name}:api",
+            vendor=cls.provider_name,
+            route="api",
+            client=_FoundryClient(
+                openai.AsyncOpenAI(api_key=api_key, base_url=base_url, max_retries=0), credential
+            ),
+            adapter=cls(model, family, deployment_type, context_window, capabilities),
+            model=model,
+            is_cloud=True,
+            is_local=False,
+            base_url=base_url,
+            capabilities=capabilities,
+        )
+
+    def display_name(self) -> str:
+        return "Azure AI Foundry"
+
+    def substrate_type(self) -> str:
+        return self.model_family
+
+    def provider_capabilities(self) -> ProviderCapabilities:
+        return self._capabilities
+
+    async def list_models(self, client: _FoundryClient) -> list[ModelInfo]:
+        return [ModelInfo(
+            id=self.model,
+            provider=self.provider_name,
+            display_name=self.model,
+            supports_tools=self._capabilities.supports_tools,
+            supports_streaming=self._capabilities.supports_streaming,
+            supports_vision=self._capabilities.supports_vision,
+            context_limit=self.context_window,
+        )]
+
+    def _content_filter(self) -> Callable[[str], str] | None:
+        return _DeepSeekContent().feed if self.model_family == "deepseek" else None
+
+    def _request_options(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        format: str | None,
+        response_format: type[BaseModel] | None,
+        kwargs: dict[str, Any],
+        *,
+        streaming: bool = False,
+        streaming_tools: bool = False,
+    ) -> dict[str, Any]:
+        if model != self.model:
+            raise ValueError("Azure Foundry can only call the deployment configured for this route.")
+        if kwargs.get("store") or kwargs.get("extra_body"):
+            raise ValueError("Azure Foundry requires stateless Chat Completions without raw body overrides.")
+        caps = self._capabilities
+        if streaming and not caps.supports_streaming:
+            raise NotImplementedError("Streaming is disabled for this Azure Foundry deployment.")
+        if not caps.supports_tools and (
+            tools or any(msg.get("tool_calls") or msg.get("role") == "tool" for msg in messages)
+        ):
+            raise ValueError("Tools are disabled for this Azure Foundry deployment.")
+        if streaming_tools and tools and caps.tool_streaming_mode != ToolStreamingMode.NATIVE_DELTA:
+            raise ValueError("Streaming tool calls are disabled for this Azure Foundry deployment.")
+        if response_format is not None and caps.structured_output_mode != StructuredOutputMode.JSON_SCHEMA:
+            raise ValueError("JSON Schema structured output is disabled for this Azure Foundry deployment.")
+        if format == "json" and not caps.supports_structured_output:
+            raise ValueError("JSON object structured output is disabled for this Azure Foundry deployment.")
+        if not caps.supports_vision and any(
+            part.get("type") == "image_url"
+            for msg in messages
+            if isinstance(msg.get("content"), list)
+            for part in msg["content"]
+            if isinstance(part, dict)
+        ):
+            raise ValueError("Vision is disabled for this Azure Foundry deployment.")
+        if kwargs.get("reasoning_effort") is not None and not caps.supports_reasoning_control:
+            raise ValueError("Reasoning control is disabled for this Azure Foundry deployment.")
+        options = {
+            key: kwargs[key]
+            for key in (*_PASSTHROUGH, "max_tokens")
+            if key in kwargs and kwargs[key] is not None
+        }
+        options["store"] = False
+        return options
+
+    async def get_response(
+        self,
+        client: _FoundryClient,
+        model: str,
+        messages: list[dict[str, Any]],
+        format: str | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        response_format: type[BaseModel] | None = None,
+        **kwargs: Any,
+    ) -> LLMResponse:
+        options = self._request_options(
+            model, messages, tools, format, response_format, kwargs,
+        )
+        response = await client.chat.completions.create(
+            model=model,
+            messages=normalize_messages(messages),
+            **completion_kwargs(format, tools, response_format, options, passthrough_keys=_PASSTHROUGH),
+        )
+        result = to_llm_response(
+            response, strict_tool_calls=True, content_filter=self._content_filter(),
+        )
+        if not tools and (result.has_tool_calls or result.stop_reason in {"tool_calls", "function_call"}):
+            raise LLMProtocolError("Azure Foundry returned tool evidence without a tool request.")
+        return result
+
+    async def get_streaming_response(
+        self,
+        client: _FoundryClient,
+        model: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        response_format: type[BaseModel] | None = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[str | LLMResponse]:
+        options = self._request_options(
+            model, messages, tools, None, response_format, kwargs, streaming=True,
+        )
+        async with aclosing(stream_text_only(
+            client, model, messages, tools, response_format, passthrough_keys=_PASSTHROUGH,
+            content_filter=self._content_filter(), **options,
+        )) as stream:
+            async for item in stream:
+                yield item
+
+    async def get_streaming_response_with_tools(
+        self,
+        client: _FoundryClient,
+        model: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        response_format: type[BaseModel] | None = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[str | ToolCallStarted | LLMResponse]:
+        options = self._request_options(
+            model, messages, tools, None, response_format, kwargs,
+            streaming=True, streaming_tools=True,
+        )
+        stream_completion = stream_with_tool_calls if tools else stream_text_only
+        async with aclosing(stream_completion(
+            client, model, messages, tools, response_format, passthrough_keys=_PASSTHROUGH,
+            content_filter=self._content_filter(), strict_tool_calls=True, **options,
+        )) as stream:
+            async for item in stream:
+                yield item

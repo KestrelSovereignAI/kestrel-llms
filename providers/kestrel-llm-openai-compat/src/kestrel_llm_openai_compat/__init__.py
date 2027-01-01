@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from contextlib import aclosing
 from typing import (
     Any,
@@ -101,6 +102,7 @@ def normalize_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 MessageNormalizer = Callable[[List[Dict[str, Any]]], List[Dict[str, Any]]]
+ContentFilter = Callable[[str], str]
 
 
 def completion_kwargs(
@@ -156,22 +158,52 @@ def _native_finish_reason(choice: Any) -> Optional[str]:
     return reason
 
 
-def _tool_call(call_id: Any, name: Any, arguments: Any) -> ToolCall:
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate tool argument key.")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(_value: str) -> Any:
+    raise ValueError("Non-JSON tool argument constant.")
+
+
+def _tool_call(call_id: Any, name: Any, arguments: Any, *, strict: bool = False) -> ToolCall:
     """Decode one complete native call without repairing malformed evidence."""
     if any(type(value) is not str or not value for value in (call_id, name)):
         raise LLMProtocolError("OpenAI tool call requires its native id and name.")
+    if strict and (not call_id.strip() or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name)):
+        raise LLMProtocolError("OpenAI tool call has an invalid native id or function name.")
     if type(arguments) is not str:
         raise LLMProtocolError("OpenAI tool arguments must be a JSON object string.")
     try:
-        parsed = json.loads(arguments)
-    except json.JSONDecodeError as error:
+        if strict:
+            parsed = json.loads(
+                arguments, object_pairs_hook=_unique_json_object, parse_constant=_reject_json_constant,
+            )
+        else:
+            parsed = json.loads(arguments)
+    except (ValueError, RecursionError) as error:
         raise LLMProtocolError("OpenAI tool arguments must contain valid JSON.") from error
     if not isinstance(parsed, dict):
         raise LLMProtocolError("OpenAI tool arguments must contain a JSON object.")
     return ToolCall(id=call_id, name=name, arguments=parsed)
 
 
-def to_llm_response(response: Any) -> LLMResponse:
+def _require_unique_tool_ids(tool_calls: list[ToolCall]) -> None:
+    if len({call.id for call in tool_calls}) != len(tool_calls):
+        raise LLMProtocolError("OpenAI completion returned duplicate tool call ids.")
+
+
+def to_llm_response(
+    response: Any,
+    *,
+    strict_tool_calls: bool = False,
+    content_filter: Optional[ContentFilter] = None,
+) -> LLMResponse:
     """Convert a non-streaming SDK response while preserving the raw object.
 
     Kestrel core knows how to extract provider ``reasoning_content`` from
@@ -184,15 +216,22 @@ def to_llm_response(response: Any) -> LLMResponse:
     if getattr(message, "tool_calls", None):
         tool_calls = []
         for call in message.tool_calls:
+            if strict_tool_calls and getattr(call, "type", None) != "function":
+                raise LLMProtocolError("OpenAI tool calls must be function calls.")
             function = getattr(call, "function", None)
             tool_calls.append(_tool_call(
                 getattr(call, "id", None), getattr(function, "name", None),
-                getattr(function, "arguments", None),
+                getattr(function, "arguments", None), strict=strict_tool_calls,
             ))
+        if strict_tool_calls:
+            _require_unique_tool_ids(tool_calls)
 
     usage = getattr(response, "usage", None)
+    content = getattr(message, "content", None)
+    if content_filter is not None and isinstance(content, str):
+        content = content_filter(content) or None
     return LLMResponse(
-        content=getattr(message, "content", None),
+        content=content,
         tool_calls=tool_calls,
         raw=response,
         input_tokens=getattr(usage, "prompt_tokens", None),
@@ -210,6 +249,9 @@ async def stream_with_tool_calls(
     response_format: Optional[Type[BaseModel]] = None,
     passthrough_keys: Iterable[str] = STANDARD_COMPLETION_KWARGS,
     message_normalizer: MessageNormalizer = normalize_messages,
+    *,
+    strict_tool_calls: bool = False,
+    content_filter: Optional[ContentFilter] = None,
     **kwargs: Any,
 ) -> AsyncIterator[Union[str, ToolCallStarted, LLMResponse]]:
     """Stream text and OpenAI-compatible tool calls.
@@ -259,9 +301,13 @@ async def stream_with_tool_calls(
             if isinstance(reasoning, str) and reasoning:
                 reasoning_content += reasoning
             if isinstance(content, str) and content:
-                text_content += content
-                yield content
+                visible = content_filter(content) if content_filter is not None else content
+                if visible:
+                    text_content += visible
+                    yield visible
             for delta_call in deltas:
+                if strict_tool_calls and getattr(delta_call, "type", None) not in (None, "function"):
+                    raise LLMProtocolError("OpenAI tool call deltas must be function calls.")
                 index = delta_call.index
                 if type(index) is not int or index < 0:
                     raise LLMProtocolError("OpenAI tool delta requires a non-negative integer index.")
@@ -291,8 +337,15 @@ async def stream_with_tool_calls(
 
     parsed_tool_calls = []
     for current in tool_calls.values():
-        # Native streams may finish a zero-argument call without JSON deltas.
-        parsed_tool_calls.append(_tool_call(current["id"], current["name"], current["arguments"] or "{}"))
+        arguments = current["arguments"]
+        if not strict_tool_calls and not arguments:
+            # Some providers finish zero-argument calls without JSON deltas.
+            arguments = "{}"
+        parsed_tool_calls.append(_tool_call(
+            current["id"], current["name"], arguments, strict=strict_tool_calls,
+        ))
+    if strict_tool_calls:
+        _require_unique_tool_ids(parsed_tool_calls)
     yield LLMResponse(
         content=text_content or None, tool_calls=parsed_tool_calls or None,
         raw={"reasoning_content": reasoning_content} if reasoning_content else None,
@@ -309,6 +362,8 @@ async def stream_text_only(
     response_format: Optional[Type[BaseModel]] = None,
     passthrough_keys: Iterable[str] = STANDARD_COMPLETION_KWARGS,
     message_normalizer: MessageNormalizer = normalize_messages,
+    *,
+    content_filter: Optional[ContentFilter] = None,
     **kwargs: Any,
 ) -> AsyncIterator[Union[str, LLMResponse]]:
     """Project the canonical stream without accepting any tool evidence."""
@@ -316,7 +371,8 @@ async def stream_text_only(
         raise LLMProtocolError("Plain streaming does not accept tools; use the with-tools method.")
     async with aclosing(stream_with_tool_calls(
         client, model, messages, None, response_format,
-        passthrough_keys=passthrough_keys, message_normalizer=message_normalizer, **kwargs,
+        passthrough_keys=passthrough_keys, message_normalizer=message_normalizer,
+        content_filter=content_filter, **kwargs,
     )) as stream:
         async for item in stream:
             if isinstance(item, ToolCallStarted) or (

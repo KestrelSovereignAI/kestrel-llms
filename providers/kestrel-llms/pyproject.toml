@@ -1,6 +1,6 @@
 [project]
 name = "kestrel-llms"
-version = "0.2.0"
+version = "0.2.1"
 description = "Convenience extras for Kestrel Sovereign LLM provider plugins."
 requires-python = ">=3.11"
 dependencies = [
@@ -13,8 +13,10 @@ xai = ["kestrel-llm-xai>=0.2.0,<0.3"]
 kimi = ["kestrel-llm-kimi>=0.2.0,<0.3"]
 vertex = ["kestrel-llm-vertex>=0.2.0,<0.3"]
 bedrock = ["kestrel-llm-bedrock>=0.2.0,<0.3"]
+azure-foundry = ["kestrel-llm-azure-foundry>=0.2.0,<0.3"]
 cloud = [
     "kestrel-llm-bedrock>=0.2.0,<0.3",
+    "kestrel-llm-azure-foundry>=0.2.0,<0.3",
     "kestrel-llm-deepseek>=0.2.0,<0.3",
     "kestrel-llm-xai>=0.2.0,<0.3",
     "kestrel-llm-kimi>=0.2.0,<0.3",
@@ -22,6 +24,7 @@ cloud = [
 ]
 all = [
     "kestrel-llm-bedrock>=0.2.0,<0.3",
+    "kestrel-llm-azure-foundry>=0.2.0,<0.3",
     "kestrel-llm-deepseek>=0.2.0,<0.3",
     "kestrel-llm-xai>=0.2.0,<0.3",
     "kestrel-llm-kimi>=0.2.0,<0.3",

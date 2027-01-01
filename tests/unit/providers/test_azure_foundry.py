@@ -1,0 +1,564 @@
+"""Verify Azure Foundry auth and Chat Completions on the real SDK request path."""
+
+import json
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, call
+
+import httpx2
+import pytest
+from azure.core.credentials import AccessToken
+from azure.core.exceptions import ClientAuthenticationError
+from azure.core.pipeline.policies import _authentication
+from azure.identity import CredentialUnavailableError
+from pydantic import BaseModel
+
+import kestrel_llm_azure_foundry as foundry
+from completion_peer import chunk, openai_response
+from kestrel_sdk.llm import (
+    LLMProtocolError, LLMResponse, ProviderCapabilities, StructuredOutputMode,
+    ToolCall, ToolCallStarted, ToolStreamingMode,
+)
+
+
+class Answer(BaseModel):
+    status: str
+
+
+MESSAGES = [{"role": "user", "content": "Status?"}]
+TOOL = {"type": "function", "function": {"name": "record"}}
+
+
+@pytest.fixture
+def route():
+    return {
+        "base_url": "https://owned-resource.openai.azure.com/openai/v1",
+        "model": "custom-alias",
+        "deployment_model": "DeepSeek-V4-Flash",
+        "deployment_type": "DataZoneStandard",
+        "context_window": 100_000,
+    }
+
+
+@pytest.fixture
+def wire(monkeypatch):
+    monkeypatch.delenv("CONTAINER_APP_NAME", raising=False)
+    monkeypatch.delenv("IDENTITY_ENDPOINT", raising=False)
+    def unexpected_credential(*args, **kwargs):
+        pytest.fail("Test did not install a fake credential")
+
+    monkeypatch.setattr(foundry, "DefaultAzureCredential", unexpected_credential)
+    monkeypatch.setattr(foundry, "ManagedIdentityCredential", unexpected_credential)
+    peer = SimpleNamespace(requests=[], reply=openai_response().model_dump(), frames=None, status=200)
+    native_client = foundry.openai.AsyncOpenAI
+
+    def respond(request):
+        peer.requests.append(request)
+        payload = json.loads(request.content)
+        if peer.status != 200:
+            return httpx2.Response(peer.status, json={"error": {"message": "Test rejection"}})
+        if payload.get("stream"):
+            if peer.frames is not None:
+                frames = peer.frames
+            elif payload.get("tools"):
+                frames = [
+                    chunk({"tool_calls": [
+                        {"index": 0, "id": "call_1", "type": "function",
+                         "function": {"name": "record", "arguments": '{"status":"ok"}'}},
+                    ]}),
+                    chunk({}, reason="tool_calls"),
+                ]
+            else:
+                frames = [chunk({"content": "owned text"}), chunk({}, reason="stop")]
+            sse = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames) + "data: [DONE]\n\n"
+            return httpx2.Response(200, headers={"content-type": "text/event-stream"}, text=sse)
+        return httpx2.Response(200, json=peer.reply)
+
+    def make_client(**kwargs):
+        assert kwargs["max_retries"] == 0
+        return native_client(**kwargs, http_client=httpx2.AsyncClient(
+            transport=httpx2.MockTransport(respond),
+        ))
+
+    monkeypatch.setattr(foundry.openai, "AsyncOpenAI", make_client)
+    return peer
+
+
+@pytest.mark.parametrize("deployment_type", ["Standard", "DataZoneStandard", "GlobalStandard"])
+async def test_deployment_contract(route, wire, deployment_type):
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "deployment_type": deployment_type, "api_key": "explicit-key",
+        "capabilities": {"streaming": True, "vision": True},
+    })
+    try:
+        assert (info.name, info.vendor, info.route) == ("azure_foundry:api", "azure_foundry", "api")
+        assert info.is_cloud and not info.is_local
+        assert info.model == "custom-alias"
+        assert info.base_url == route["base_url"] + "/"
+        assert info.adapter.substrate_type() == "deepseek"
+        assert info.adapter.deployment_type == deployment_type
+        assert info.capabilities == info.adapter.provider_capabilities()
+        assert info.capabilities == ProviderCapabilities(
+            supports_vision=True,
+            vision_input_mode="openai_image_url",
+            supports_streaming=True,
+            notes=(f"Azure Foundry deployment type: {deployment_type}",),
+        )
+        [model] = await info.adapter.list_models(info.client)
+        assert model.id == info.model and model.provider == info.vendor
+        assert model.supports_streaming and model.supports_vision and not model.supports_tools
+        assert model.context_limit == route["context_window"]
+        assert wire.requests == []
+    finally:
+        await info.client.close()
+
+
+@pytest.mark.parametrize("explicit_key", [{"api_key": "explicit-key"}, {"api_key_env": "OWNED_FOUNDRY_KEY"}])
+async def test_api_key_is_used_only_when_explicit(route, wire, monkeypatch, explicit_key):
+    monkeypatch.setenv("OWNED_FOUNDRY_KEY", "explicit-key")
+    credential = Mock()
+    monkeypatch.setattr(foundry, "DefaultAzureCredential", credential)
+    info = foundry.AzureFoundryAdapter.create_provider({**route, **explicit_key})
+    try:
+        response = await info.adapter.get_response(info.client, info.model, [])
+        assert response.content == "owned text"
+        [request] = wire.requests
+        assert request.headers["Authorization"] == "Bearer explicit-key"
+        assert request.url.path == "/openai/v1/chat/completions"
+        assert not request.url.query
+        assert json.loads(request.content)["store"] is False
+        credential.assert_not_called()
+    finally:
+        await info.client.close()
+
+
+@pytest.mark.parametrize("in_container_app", [False, True])
+@pytest.mark.parametrize("elapsed", [950, 1001], ids=["before-expiry", "after-expiry"])
+async def test_entra_token_is_reused_then_refreshed(route, wire, monkeypatch, in_container_app, elapsed):
+    now = int(time.time())
+    clock = SimpleNamespace(time=lambda: now)
+    monkeypatch.setattr(_authentication, "time", clock)
+    credential = SimpleNamespace(
+        get_token=AsyncMock(side_effect=[
+            AccessToken("before-refresh", now + 1000),
+            AccessToken("after-refresh", now + 1500),
+        ]),
+        close=AsyncMock(),
+    )
+    default = Mock(return_value=credential)
+    managed = Mock(return_value=credential)
+    monkeypatch.setattr(foundry, "DefaultAzureCredential", default)
+    monkeypatch.setattr(foundry, "ManagedIdentityCredential", managed)
+    if in_container_app:
+        monkeypatch.setenv("CONTAINER_APP_NAME", "owned-container")
+    monkeypatch.setenv("IDENTITY_ENDPOINT", "unused-test-endpoint")
+    info = foundry.AzureFoundryAdapter.create_provider(route)
+    try:
+        credential.get_token.assert_not_awaited()
+        await info.adapter.get_response(info.client, info.model, [])
+        await info.adapter.get_response(info.client, info.model, [])
+        now += elapsed
+        await info.adapter.get_response(info.client, info.model, [])
+        assert [r.headers["Authorization"] for r in wire.requests] == [
+            "Bearer before-refresh", "Bearer before-refresh", "Bearer after-refresh",
+        ]
+        assert credential.get_token.await_args_list == [call("https://cognitiveservices.azure.com/.default")] * 2
+        if in_container_app:
+            managed.assert_called_once_with(client_id=None)
+            default.assert_not_called()
+        else:
+            default.assert_called_once_with()
+            managed.assert_not_called()
+    finally:
+        await info.client.close()
+    credential.close.assert_awaited_once_with()
+
+
+async def test_user_assigned_identity_is_selected_explicitly(route, wire, monkeypatch):
+    managed = Mock(return_value=SimpleNamespace(close=AsyncMock()))
+    monkeypatch.setattr(foundry, "ManagedIdentityCredential", managed)
+    info = foundry.AzureFoundryAdapter.create_provider({**route, "managed_identity_client_id": "owned-id"})
+    try:
+        managed.assert_called_once_with(client_id="owned-id")
+    finally:
+        await info.client.close()
+
+
+@pytest.mark.parametrize("operation", ["get_response", "get_streaming_response"])
+async def test_missing_entra_credential_refuses_call_before_http(route, wire, monkeypatch, operation):
+    monkeypatch.delenv("AZURE_OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    credential = SimpleNamespace(
+        get_token=AsyncMock(side_effect=CredentialUnavailableError("No Entra credential is available")),
+        close=AsyncMock(),
+    )
+    monkeypatch.setattr(foundry, "DefaultAzureCredential", lambda: credential)
+    info = foundry.AzureFoundryAdapter.create_provider({**route, "capabilities": {"streaming": True}})
+    try:
+        operation_result = getattr(info.adapter, operation)(info.client, info.model, MESSAGES)
+        with pytest.raises(ClientAuthenticationError, match="could not acquire a Microsoft Entra token"):
+            if operation == "get_response":
+                await operation_result
+            else:
+                await anext(operation_result)
+        credential.get_token.assert_awaited_once()
+        assert wire.requests == []
+    finally:
+        await info.client.close()
+
+
+@pytest.mark.parametrize("failure", ["credential", "empty-token", "http-401"])
+async def test_entra_failure_never_falls_back_to_ambient_keys(route, wire, monkeypatch, failure):
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "ambient-azure")
+    monkeypatch.setenv("OPENAI_API_KEY", "ambient-openai")
+    monkeypatch.setenv("OPENAI_ADMIN_KEY", "ambient-admin")
+    get_token = AsyncMock(return_value=AccessToken("entra-token", int(time.time()) + 1000))
+    if failure == "credential":
+        get_token.side_effect = ClientAuthenticationError("Mock Entra failure")
+    elif failure == "empty-token":
+        get_token.return_value = AccessToken("", int(time.time()) + 1000)
+    else:
+        wire.status = 401
+    monkeypatch.setenv("CONTAINER_APP_NAME", "owned-container")
+    default = Mock(side_effect=AssertionError("Managed identity switched credentials"))
+    monkeypatch.setattr(foundry, "DefaultAzureCredential", default)
+    monkeypatch.setattr(
+        foundry, "ManagedIdentityCredential", lambda **_: SimpleNamespace(get_token=get_token, close=AsyncMock()),
+    )
+    info = foundry.AzureFoundryAdapter.create_provider(route)
+    try:
+        if failure == "http-401":
+            with pytest.raises(foundry.openai.AuthenticationError):
+                await info.adapter.get_response(info.client, info.model, MESSAGES)
+            [request] = wire.requests
+            assert request.headers["Authorization"] == "Bearer entra-token"
+        else:
+            with pytest.raises(ClientAuthenticationError, match="Microsoft Entra token"):
+                await info.adapter.get_response(info.client, info.model, MESSAGES)
+            assert wire.requests == []
+        get_token.assert_awaited_once()
+        default.assert_not_called()
+    finally:
+        await info.client.close()
+
+
+@pytest.mark.parametrize(("overrides", "error"), [
+    ({"base_url": "https://elsewhere.example/openai/v1/"}, "base_url"),
+    ({"base_url": "https://owned.openai.azure.com@elsewhere.example/openai/v1/"}, "base_url"),
+    ({"base_url": "https://owned.openai.azure.com/openai/v1/?version=old"}, "base_url"),
+    ({"model": "auto"}, "specific deployment"),
+    ({"deployment_model": None}, "deployment_model"),
+    ({"deployment_model": "gpt"}, "deployment_model"),
+    ({"deployment_model": "deepseek-v3", "model": "gpt-5-mini"}, "deployment_model"),
+    ({"deployment_type": "Global"}, "deployment_type"),
+    ({"context_window": True}, "context_window"),
+    ({"context_window": 0}, "context_window"),
+    ({"context_window": None}, "context_window"),
+    ({"capabilities": []}, "capabilities"),
+    ({"capabilities": {"streaming": "false"}}, "capabilities"),
+    ({"capabilities": {"batch": True}}, "capabilities"),
+    ({"capabilities": {"structured_output": "schema"}}, "structured_output"),
+    ({"capabilities": {"streaming_tools": True, "streaming": True}}, "requires both"),
+    ({"capabilities": {"streaming_tools": True, "tools": True}}, "requires both"),
+    ({"api_key": ""}, "non-empty key"),
+    ({"api_key_env": "not-a-variable"}, "name an environment variable"),
+    ({"api_key_env": "OWNED_MISSING_FOUNDRY_KEY"}, "requires a key"),
+    ({"api_key": "explicit-key", "api_key_env": "OWNED_MISSING_FOUNDRY_KEY"}, "only one"),
+    ({"api_key": "explicit-key", "managed_identity_client_id": "id"}, "either"),
+    ({"managed_identity_client_id": ""}, "non-empty client ID"),
+])
+def test_invalid_config_is_rejected_before_client_creation(route, monkeypatch, overrides, error):
+    monkeypatch.delenv("OWNED_MISSING_FOUNDRY_KEY", raising=False)
+    native = Mock()
+    monkeypatch.setattr(foundry.openai, "AsyncOpenAI", native)
+    with pytest.raises(ValueError, match=error):
+        foundry.AzureFoundryAdapter.create_provider({**route, **overrides})
+    native.assert_not_called()
+
+
+async def test_stateless_schema_and_stream_requests_share_completion_contract(route, wire):
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key", "deployment_model": "gpt-5-mini",
+        "capabilities": {
+            "tools": True, "streaming": True, "streaming_tools": True,
+            "structured_output": "json_schema", "reasoning_control": True,
+        },
+    })
+    tool = {"type": "function", "function": {"name": "record"}}
+    adapter, client, model = info.adapter, info.client, info.model
+    try:
+        response = await adapter.get_response(
+            client, model, [], response_format=Answer, max_tokens=128, reasoning_effort="low",
+        )
+        assert response.stop_reason == "stop" and response.total_tokens == 5
+        plain = [item async for item in adapter.get_streaming_response(client, model, [])]
+        assert plain[0] == "owned text" and plain[-1].stop_reason == "stop"
+        with_tools = [
+            item async for item in adapter.get_streaming_response_with_tools(client, model, [], tools=[tool])
+        ]
+        assert isinstance(with_tools[0], ToolCallStarted)
+        assert with_tools[-1].stop_reason == "tool_calls"
+        assert with_tools[-1].tool_calls == [ToolCall(id="call_1", name="record", arguments={"status": "ok"})]
+        payloads = [json.loads(request.content) for request in wire.requests]
+        assert all(payload["model"] == model and payload["store"] is False for payload in payloads)
+        assert payloads[0]["response_format"] == {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "Answer", "strict": True,
+                "schema": {**Answer.model_json_schema(), "additionalProperties": False},
+            },
+        }
+        assert payloads[0]["max_completion_tokens"] == 128
+        assert payloads[0]["reasoning_effort"] == "low"
+        assert payloads[1]["stream_options"] == payloads[2]["stream_options"] == {"include_usage": True}
+        assert payloads[2]["tools"] == [tool]
+        with pytest.raises(LLMProtocolError, match="does not accept tools"):
+            await anext(adapter.get_streaming_response(client, model, [], tools=[tool]))
+        assert len(wire.requests) == 3
+    finally:
+        await client.close()
+
+
+async def test_disabled_capabilities_and_storage_are_rejected_before_io(route, wire):
+    info = foundry.AzureFoundryAdapter.create_provider({**route, "api_key": "explicit-key"})
+    adapter, client, model = info.adapter, info.client, info.model
+    try:
+        for options, error in [
+            ({"tools": [{"type": "function"}]}, "Tools"),
+            ({"response_format": Answer}, "structured output"),
+            ({"format": "json"}, "structured output"),
+            ({"reasoning_effort": "low"}, "Reasoning control"),
+            ({"store": True}, "stateless"),
+            ({"extra_body": {"store": True}}, "stateless"),
+            ({"extra_body": {"model": "other-deployment"}}, "stateless"),
+        ]:
+            with pytest.raises(ValueError, match=error):
+                await adapter.get_response(client, model, [], **options)
+        with pytest.raises(ValueError, match="Vision"):
+            await adapter.get_response(client, model, [{"content": [{"type": "image_url"}]}])
+        with pytest.raises(ValueError, match="configured for this route"):
+            await adapter.get_response(client, "different-deployment", [])
+        with pytest.raises(NotImplementedError, match="Streaming"):
+            await anext(adapter.get_streaming_response(client, model, []))
+        with pytest.raises(NotImplementedError, match="Streaming"):
+            await anext(adapter.get_streaming_response_with_tools(client, model, []))
+        for message in [{"role": "assistant", "tool_calls": [TOOL]}, {"role": "tool"}]:
+            with pytest.raises(ValueError, match="Tools are disabled"):
+                await adapter.get_response(client, model, [message])
+        assert wire.requests == []
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize(("deployed_model", "host", "family", "mode"), [
+    ("gpt-5-mini", "openai.azure.com", "gpt", "none"),
+    ("DeepSeek-V4-Flash", "services.ai.azure.com", "deepseek", "json_object"),
+    ("DeepSeek-V4-Pro", "openai.azure.com", "deepseek", "json_object"),
+])
+async def test_v1_wire_shape_uses_deployment_alias(route, wire, deployed_model, host, family, mode):
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "base_url": f"https://owned-resource.{host}/openai/v1/",
+        "deployment_model": deployed_model, "model_family": "ignored",
+        "api_key": "explicit-key", "capabilities": {"structured_output": mode},
+    })
+    try:
+        assert info.adapter.substrate_type() == family
+        assert info.capabilities.structured_output_mode == StructuredOutputMode(mode)
+        kwargs = {"format": "json"} if mode == "json_object" else {}
+        await info.adapter.get_response(info.client, info.model, MESSAGES, max_tokens=128, **kwargs)
+        [request] = wire.requests
+        assert request.url.host == f"owned-resource.{host}"
+        assert request.url.path == "/openai/v1/chat/completions"
+        assert not request.url.query
+        expected = {
+            "model": route["model"], "messages": MESSAGES, "max_completion_tokens": 128, "store": False,
+        }
+        if mode == "json_object":
+            expected["response_format"] = {"type": "json_object"}
+            with pytest.raises(ValueError, match="JSON Schema structured output"):
+                await info.adapter.get_response(info.client, info.model, MESSAGES, response_format=Answer)
+            assert len(wire.requests) == 1
+        assert json.loads(request.content) == expected
+    finally:
+        await info.client.close()
+
+
+async def test_streaming_tools_require_an_independent_declaration(route, wire):
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key", "capabilities": {"tools": True, "streaming": True},
+    })
+    try:
+        assert info.capabilities.supports_tools and info.capabilities.supports_streaming
+        assert info.capabilities.tool_streaming_mode == ToolStreamingMode.NONE
+        with pytest.raises(ValueError, match="Streaming tool calls are disabled"):
+            await anext(info.adapter.get_streaming_response_with_tools(
+                info.client, info.model, MESSAGES, tools=[TOOL],
+            ))
+        assert wire.requests == []
+    finally:
+        await info.client.close()
+
+
+@pytest.mark.parametrize(("parts", "visible"), [
+    (["Answer"], "Answer"),
+    (["<th", "ink>first ", "<think>nested</thi", "nk> last</thin", "k>A", "nswer"], "Answer"),
+    (["Answer", "<think>unfinished reasoning"], "Answer"),
+    (["<think>reasoning only</think>"], None),
+    (["Answer<thi"], "Answer"),
+])
+async def test_deepseek_reasoning_does_not_become_content(route, wire, parts, visible):
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key", "capabilities": {"streaming": True},
+    })
+    message = wire.reply["choices"][0]["message"]
+    message.update(content="".join(parts), reasoning_content="separate reasoning")
+    wire.frames = [
+        chunk({"reasoning_content": "separate reasoning"}),
+        *(chunk({"content": part}) for part in parts),
+        chunk({}, reason="stop"),
+    ]
+    try:
+        response = await info.adapter.get_response(info.client, info.model, MESSAGES)
+        assert response.content == visible
+        assert response.raw.choices[0].message.reasoning_content == "separate reasoning"
+        for method in (info.adapter.get_streaming_response, info.adapter.get_streaming_response_with_tools):
+            items = [item async for item in method(info.client, info.model, MESSAGES)]
+            assert "".join(items[:-1]) == (visible or "")
+            assert items[-1].content == visible
+            assert items[-1].raw == {"reasoning_content": "separate reasoning"}
+            assert items[-1].stop_reason == "stop"
+    finally:
+        await info.client.close()
+
+
+async def test_gpt_content_preserves_literal_think_tags(route, wire):
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key", "deployment_model": "gpt-5-mini",
+    })
+    wire.reply["choices"][0]["message"]["content"] = "Use <think> to open this tag."
+    try:
+        response = await info.adapter.get_response(info.client, info.model, MESSAGES)
+        assert response.content == "Use <think> to open this tag."
+    finally:
+        await info.client.close()
+
+
+def tool_call(arguments, *, call_id="call_1", name="record", kind="function"):
+    return {"id": call_id, "type": kind, "function": {"name": name, "arguments": arguments}}
+
+
+def reply_with_tools(wire, *calls):
+    choice = wire.reply["choices"][0]
+    choice["message"].update(content=None, tool_calls=list(calls))
+    choice["finish_reason"] = "tool_calls"
+    wire.frames = [
+        chunk({"tool_calls": [{"index": i, **call} for i, call in enumerate(calls)]}),
+        chunk({}, reason="tool_calls"),
+    ]
+
+
+@pytest.fixture
+async def tool_route(route, wire):
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key",
+        "capabilities": {"tools": True, "streaming": True, "streaming_tools": True},
+    })
+    try:
+        yield info
+    finally:
+        await info.client.close()
+
+
+async def test_deepseek_tool_call_and_reasoning_replay(tool_route, wire):
+    info = tool_route
+    reply_with_tools(wire, tool_call('{"status":"ok"}'))
+    wire.reply["choices"][0]["message"].update(
+        content="<think>inline reasoning</think>", reasoning_content="separate reasoning",
+    )
+    history_call = tool_call({"status": "previous"}, call_id="prior")
+    history = [
+        *MESSAGES,
+        {"role": "assistant", "tool_calls": [history_call], "reasoning_content": "previous reasoning"},
+        {"role": "tool", "tool_call_id": "prior", "content": "ok"},
+    ]
+    reply = await info.adapter.get_response(info.client, info.model, history, tools=[TOOL])
+    assert reply.content is None and reply.stop_reason == "tool_calls"
+    assert reply.raw.choices[0].message.reasoning_content == "separate reasoning"
+    assert reply.tool_calls == [ToolCall(id="call_1", name="record", arguments={"status": "ok"})]
+    [request] = wire.requests
+    body = json.loads(request.content)
+    assert body["model"] == info.model and body["store"] is False
+    assert body["tools"] == [TOOL] and body["tool_choice"] == "auto"
+    assistant = body["messages"][1]
+    assert assistant["reasoning_content"] == "previous reasoning"
+    assert json.loads(assistant["tool_calls"][0]["function"]["arguments"]) == {"status": "previous"}
+    assert history_call["function"]["arguments"] == {"status": "previous"}
+
+    wire.frames = [
+        chunk({"content": "<thi", "reasoning_content": "separate reasoning"}),
+        chunk({"content": "nk>inline reasoning</think>"}),
+        chunk({"tool_calls": [{"index": 0, **tool_call('{"status":')}]}),
+        chunk({"tool_calls": [{"index": 0, "function": {"arguments": '"ok"}'}}]}),
+        chunk({}, reason="tool_calls"),
+    ]
+    events = [event async for event in info.adapter.get_streaming_response_with_tools(
+        info.client, info.model, history, tools=[TOOL],
+    )]
+    assert events[0] == ToolCallStarted(index=0, id="call_1", name="record")
+    assert len(events) == 2
+    assert events[-1].content is None and events[-1].tool_calls == reply.tool_calls
+    assert events[-1].raw == {"reasoning_content": "separate reasoning"}
+
+
+@pytest.mark.parametrize(("calls", "error"), [
+    ([tool_call("{")], "valid JSON"),
+    ([tool_call("")], "valid JSON"),
+    ([tool_call("null")], "JSON object"),
+    ([tool_call('{"nested":{"duplicate":1,"duplicate":2}}')], "valid JSON"),
+    ([tool_call('{"value":NaN}')], "valid JSON"),
+    ([tool_call("{}", call_id="")], "native id|identity fields"),
+    ([tool_call("{}", name="bad name")], "function name"),
+    ([tool_call("{}", kind="custom")], "function call"),
+    ([tool_call("{}"), tool_call("{}")], "duplicate tool call ids"),
+])
+async def test_malformed_tool_calls_fail_closed_in_both_modes(tool_route, wire, calls, error):
+    info = tool_route
+    # Even a valid sibling must not become executable if another call is malformed.
+    reply_with_tools(wire, tool_call("{}", call_id="valid_sibling"), *calls)
+    with pytest.raises(LLMProtocolError, match=error):
+        await info.adapter.get_response(info.client, info.model, MESSAGES, tools=[TOOL])
+    events = []
+    with pytest.raises(LLMProtocolError, match=error):
+        async for event in info.adapter.get_streaming_response_with_tools(
+            info.client, info.model, MESSAGES, tools=[TOOL],
+        ):
+            events.append(event)
+    assert not any(isinstance(event, LLMResponse) for event in events)
+
+
+async def test_unsolicited_tool_calls_are_refused(tool_route, wire):
+    info = tool_route
+    reply_with_tools(wire, tool_call("{}"))
+    with pytest.raises(LLMProtocolError, match="without a tool request"):
+        await info.adapter.get_response(info.client, info.model, MESSAGES)
+    for method in (info.adapter.get_streaming_response, info.adapter.get_streaming_response_with_tools):
+        with pytest.raises(LLMProtocolError, match="unexpected tool evidence"):
+            await anext(method(info.client, info.model, MESSAGES))
+
+
+async def test_streaming_zero_argument_call_requires_an_explicit_object(tool_route, wire):
+    info = tool_route
+    call = tool_call("{}")
+    reply_with_tools(wire, call)
+    events = [event async for event in info.adapter.get_streaming_response_with_tools(
+        info.client, info.model, MESSAGES, tools=[TOOL],
+    )]
+    assert events[-1].tool_calls == [ToolCall(id="call_1", name="record", arguments={})]
+
+    del call["function"]["arguments"]
+    reply_with_tools(wire, call)
+    with pytest.raises(LLMProtocolError, match="valid JSON"):
+        async for _ in info.adapter.get_streaming_response_with_tools(
+            info.client, info.model, MESSAGES, tools=[TOOL],
+        ):
+            pass
