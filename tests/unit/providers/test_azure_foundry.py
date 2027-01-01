@@ -1149,3 +1149,61 @@ async def test_deepseek_classifies_first_non_whitespace_text(route, wire, parts,
         assert response.stop_reason == events[-1].stop_reason == reason
     finally:
         await info.client.close()
+
+
+@pytest.mark.parametrize("method", ["get_response", "get_streaming_response", "get_streaming_response_with_tools"])
+@pytest.mark.parametrize("root_type", [list[str], str, str | list[str]], ids=["array", "scalar", "union"])
+async def test_foundry_rejects_nonobject_schema_before_building_request(route, wire, method, root_type, monkeypatch):
+    from pydantic import RootModel
+
+    class NonObject(RootModel[root_type]):
+        pass
+
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key",
+        "capabilities": {"streaming": True, "structured_output": "json_schema"},
+    })
+    wire.reply["choices"][0]["message"]["content"] = '["test"]'
+    wire.frames = [chunk({"content": '["test"]'}), chunk({}, reason="stop")]
+    completions = info.client.chat.completions
+    native_create = completions.create
+
+    async def recorded_request(**kwargs):
+        return await native_create(**kwargs)
+
+    create = AsyncMock(side_effect=recorded_request)
+    monkeypatch.setattr(completions, "create", create)
+    try:
+        with pytest.raises(ValueError, match=r"NonObject.*wrap .*in an object model"):
+            result = getattr(info.adapter, method)(info.client, info.model, MESSAGES, response_format=NonObject)
+            if method == "get_response":
+                await result
+            else:
+                _ = [item async for item in result]
+        create.assert_not_called()
+        assert wire.requests == []
+    finally:
+        await info.client.close()
+
+
+async def test_foundry_emits_an_object_root_for_recursive_models(route, wire):
+    class Tree(BaseModel):
+        label: str
+        children: list["Tree"]
+
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key", "capabilities": {"structured_output": "json_schema"},
+    })
+    answer = '{"label":"root","children":[{"label":"leaf","children":[]}]}'
+    wire.reply["choices"][0]["message"]["content"] = answer
+    try:
+        result = await info.adapter.get_response(info.client, info.model, MESSAGES, response_format=Tree)
+        assert result.content == answer
+        [request] = wire.requests
+        schema = json.loads(request.content)["response_format"]["json_schema"]["schema"]
+        assert schema["type"] == "object" and schema["additionalProperties"] is False
+        assert "$ref" not in schema
+        assert schema["properties"]["children"]["items"]["$ref"] == "#/$defs/Tree"
+        assert schema["$defs"]["Tree"]["required"] == ["label", "children"]
+    finally:
+        await info.client.close()

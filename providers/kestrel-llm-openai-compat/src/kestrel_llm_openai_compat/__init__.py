@@ -125,7 +125,21 @@ def _normalize_strict_schema(schema: Dict[str, Any]) -> None:
 
 
 def strict_json_schema(response_format: Type[BaseModel]) -> Dict[str, Any]:
+    """Build the strict Chat Completions schema with an explicit object root."""
     schema = response_format.model_json_schema()
+    ref = schema.get("$ref")
+    if "type" not in schema and isinstance(ref, str) and ref.startswith("#/$defs/"):
+        # Pydantic puts recursive object models in $defs. Expand the root
+        # while keeping that definition available to the child references.
+        definition = schema.get("$defs", {}).get(ref.removeprefix("#/$defs/"))
+        if isinstance(definition, dict) and definition.get("type") == "object":
+            schema = {**definition, **schema}
+            del schema["$ref"]
+    if schema.get("type") != "object":
+        raise ValueError(
+            f"{response_format.__name__} has a non-object JSON schema root. "
+            "For strict structured output, wrap the response in an object model."
+        )
     _normalize_strict_schema(schema)
     return schema
 
