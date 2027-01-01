@@ -107,13 +107,11 @@ def normalize_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 MessageNormalizer = Callable[[List[Dict[str, Any]]], List[Dict[str, Any]]]
 ContentFilter = Callable[[str], str]
 
-# https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/structured-outputs#unsupported-type-specific-keywords
-# The table spells the JSON Schema keyword minLength as minlength.
-_AZURE_UNSUPPORTED_STRICT_SCHEMA_KEYWORDS = frozenset({
-    "minlength", "minLength", "maxLength", "pattern", "format",
-    "minimum", "maximum", "multipleOf",
-    "patternProperties", "unevaluatedProperties", "propertyNames", "minProperties", "maxProperties",
-    "unevaluatedItems", "contains", "minContains", "maxContains", "minItems", "maxItems", "uniqueItems",
+# Supported types, schema examples, and Pydantic-generated titles:
+# https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/structured-outputs#json-schema-support-and-limitations
+_AZURE_STRICT_SCHEMA_KEYWORDS = frozenset({
+    "type", "properties", "required", "additionalProperties", "items",
+    "enum", "anyOf", "$ref", "$defs", "description", "title",
 })
 
 
@@ -124,26 +122,21 @@ def _schema_nodes(
     if not isinstance(schema, dict):
         return
     yield schema, path
-    for key in ("properties", "$defs", "definitions", "dependentSchemas", "dependencies"):
+    for key in ("properties", "$defs"):
         children = schema.get(key)
         if isinstance(children, dict):
             for name, child in children.items():
                 yield from _schema_nodes(child, (*path, key, name))
-    for key in (
-        "items", "prefixItems", "anyOf", "allOf", "oneOf", "additionalItems",
-        "additionalProperties", "not", "if", "then", "else", "contentSchema",
-    ):
-        child = schema.get(key)
-        if isinstance(child, list):
-            for index, item in enumerate(child):
-                yield from _schema_nodes(item, (*path, key, index))
-        elif isinstance(child, dict):
-            yield from _schema_nodes(child, (*path, key))
+    for key in ("items", "additionalProperties"):
+        yield from _schema_nodes(schema.get(key), (*path, key))
+    branches = schema.get("anyOf")
+    if isinstance(branches, list):
+        for index, child in enumerate(branches):
+            yield from _schema_nodes(child, (*path, "anyOf", index))
 
 
 def _normalize_strict_schema_node(schema: Dict[str, Any]) -> None:
-    """Remove defaults and close objects in a single schema node."""
-    schema.pop("default", None)
+    """Require every property and close objects in a single schema node."""
     if schema.get("type") == "object":
         if schema.get("additionalProperties", False) is not False:
             raise ValueError("Strict JSON Schema does not support arbitrary object properties.")
@@ -170,7 +163,7 @@ def strict_json_schema(response_format: Type[BaseModel]) -> Dict[str, Any]:
     nodes = list(_schema_nodes(schema))
     for node, path in nodes:
         for keyword in node:
-            if keyword in _AZURE_UNSUPPORTED_STRICT_SCHEMA_KEYWORDS:
+            if keyword not in _AZURE_STRICT_SCHEMA_KEYWORDS:
                 location = "$" + "".join(f"[{json.dumps(part)}]" for part in path)
                 raise ValueError(
                     f"{response_format.__name__} has unsupported Azure strict JSON Schema "

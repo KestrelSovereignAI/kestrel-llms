@@ -688,13 +688,13 @@ def test_entra_route_rejects_unapproved_audience(route, monkeypatch):
 
 
 class Detail(BaseModel):
-    note: str | None = None
-    score: int = 0
+    note: str | None = Field(default_factory=lambda: None)
+    score: int = Field(default_factory=lambda: 0)
 
 
 class NestedAnswer(BaseModel):
     entries: list[Detail]
-    fallback: Detail | None = None
+    fallback: Detail | None = Field(default_factory=lambda: None)
 
 
 def test_foundry_strict_schema_normalization_is_opt_in():
@@ -735,9 +735,10 @@ def test_foundry_accepts_property_names_that_match_unsupported_keywords():
         format: str
         minimum: int
         uniqueItems: list[str]
+        oneOf: str
 
     schema = strict_json_schema(KeywordNames)
-    assert schema["required"] == ["format", "minimum", "uniqueItems"]
+    assert schema["required"] == ["format", "minimum", "uniqueItems", "oneOf"]
     assert schema["properties"]["uniqueItems"]["items"] == {"type": "string"}
 
 
@@ -1076,7 +1077,7 @@ async def test_foundry_tool_stream_hands_off_to_one_nonstream_request(route, wir
 ])
 async def test_foundry_rejects_missing_or_extra_properties_in_typed_replies(route, wire, method, content):
     class DefaultedAnswer(NestedAnswer):
-        status: str = "ok"
+        status: str = Field(default_factory=lambda: "ok")
 
     info = foundry.AzureFoundryAdapter.create_provider({
         **route, "api_key": "explicit-key",
@@ -1845,5 +1846,96 @@ async def test_foundry_typed_integer_literal_does_not_overflow_float(route, wire
             expected = {"items": [{"value": integer}]} if nested else {"value": integer}
             assert json.loads(reply.content) == expected
             assert reply.stop_reason == "stop"
+    finally:
+        await info.client.close()
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["get_response", "typed-stream"])
+async def test_foundry_rejects_discriminated_union_before_request(route, wire, streaming):
+    from typing import Literal
+
+    class TextPayload(BaseModel):
+        kind: Literal["text"]
+        text: str
+
+    class CountPayload(BaseModel):
+        kind: Literal["count"]
+        count: int
+
+    class TaggedAnswer(BaseModel):
+        payload: TextPayload | CountPayload = Field(discriminator="kind")
+
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key",
+        "capabilities": {"structured_output": "json_schema", "streaming": True},
+    })
+    content = '{"payload":{"kind":"text","text":"ready"}}'
+    wire.reply["choices"][0]["message"]["content"] = content
+    wire.frames = [chunk({"content": content}, reason="stop")]
+    try:
+        with pytest.raises(ValueError, match="unsupported") as caught:
+            if streaming:
+                _ = [event async for event in info.adapter.get_streaming_response(
+                    info.client, info.model, MESSAGES, response_format=TaggedAnswer,
+                )]
+            else:
+                await info.adapter.get_response(info.client, info.model, MESSAGES, response_format=TaggedAnswer)
+        error = str(caught.value)
+        assert "TaggedAnswer" in error and '$["properties"]["payload"]' in error
+        assert "discriminator" in error or "oneOf" in error
+        assert not wire.requests
+    finally:
+        await info.client.close()
+
+
+@pytest.mark.parametrize(("field", "keyword"), [
+    (Field(examples=["example"]), "examples"),
+    (Field(default="example"), "default"),
+], ids=["examples", "default"])
+def test_foundry_schema_allowlist_refuses_unlisted_keywords(field, keyword):
+    from kestrel_llm_openai_compat import strict_json_schema
+
+    class UnlistedKeyword(BaseModel):
+        text: str = field
+
+    with pytest.raises(ValueError, match="unsupported") as caught:
+        strict_json_schema(UnlistedKeyword)
+    assert "UnlistedKeyword" in str(caught.value)
+    assert '$["properties"]["text"]' in str(caught.value)
+    assert f"'{keyword}'" in str(caught.value)
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["get_response", "typed-stream"])
+async def test_foundry_accepts_plain_union_as_anyof(route, wire, streaming):
+    class TextPayload(BaseModel):
+        text: str
+
+    class CountPayload(BaseModel):
+        count: int
+
+    class PlainAnswer(BaseModel):
+        payload: TextPayload | CountPayload
+
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key",
+        "capabilities": {"structured_output": "json_schema", "streaming": True},
+    })
+    content = '{"payload":{"text":"ready"}}'
+    wire.reply["choices"][0]["message"]["content"] = content
+    wire.frames = [chunk({"content": content}, reason="stop")]
+    try:
+        if streaming:
+            events = [event async for event in info.adapter.get_streaming_response(
+                info.client, info.model, MESSAGES, response_format=PlainAnswer,
+            )]
+            response = events[-1]
+        else:
+            response = await info.adapter.get_response(info.client, info.model, MESSAGES, response_format=PlainAnswer)
+        assert response.content == content
+        [request] = wire.requests
+        schema = json.loads(request.content)["response_format"]["json_schema"]["schema"]
+        assert schema["properties"]["payload"]["anyOf"] == [
+            {"$ref": "#/$defs/TextPayload"}, {"$ref": "#/$defs/CountPayload"},
+        ]
     finally:
         await info.client.close()

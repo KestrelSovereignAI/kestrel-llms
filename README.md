@@ -112,8 +112,8 @@ Choose `none` (default), `json_object`,
 or `json_schema` for `structured_output`. JSON-object mode supports
 `format="json"` on streaming and non-streaming requests. Typed Pydantic
 requests require JSON Schema mode.
-Foundry rejects schemas with unsupported strict-mode keywords before sending
-a request. [Azure strict-schema keyword restrictions](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/structured-outputs#unsupported-type-specific-keywords)
+Foundry allows the documented strict-schema keywords and rejects other
+keywords before sending a request. [Azure strict-schema support and limitations](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/structured-outputs#json-schema-support-and-limitations)
 The adapter sends `store: false`
 on every Chat Completions request. It keeps separate `reasoning_content`
 in the raw response and drops a DeepSeek `<think>` block that starts at the
