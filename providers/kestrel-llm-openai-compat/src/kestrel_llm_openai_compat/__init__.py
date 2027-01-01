@@ -276,6 +276,7 @@ async def stream_with_tool_calls(
     strict_tool_calls: bool = False,
     content_filter: Optional[ContentFilter] = None,
     strict_schema: bool = False,
+    capture_refusal: bool = False,
     **kwargs: Any,
 ) -> AsyncIterator[Union[str, ToolCallStarted, LLMResponse]]:
     """Stream text and OpenAI-compatible tool calls.
@@ -296,6 +297,7 @@ async def stream_with_tool_calls(
     tool_calls: Dict[int, Dict[str, str]] = {}
     text_content = ""
     reasoning_content = ""
+    refusal_content = ""
     input_tokens = output_tokens = total_tokens = None
     stop_reason = None
 
@@ -317,15 +319,18 @@ async def stream_with_tool_calls(
             delta = choice.delta
             content = getattr(delta, "content", None)
             reasoning = getattr(delta, "reasoning_content", None)
+            refusal = getattr(delta, "refusal", None) if capture_refusal else None
             deltas = getattr(delta, "tool_calls", None) or []
             if stop_reason is not None:
-                if content or reasoning or deltas:
+                if content or reasoning or refusal or deltas:
                     raise LLMProtocolError("OpenAI stream returned content after terminal evidence.")
                 if reason is not None and reason != stop_reason:
                     raise LLMProtocolError("OpenAI stream returned conflicting terminal reasons.")
 
             if isinstance(reasoning, str) and reasoning:
                 reasoning_content += reasoning
+            if isinstance(refusal, str) and refusal:
+                refusal_content += refusal
             if isinstance(content, str) and content:
                 visible = content_filter(content) if content_filter is not None else content
                 if visible:
@@ -372,9 +377,14 @@ async def stream_with_tool_calls(
         ))
     if strict_tool_calls:
         _require_unique_tool_ids(parsed_tool_calls)
+    raw = {
+        key: value for key, value in (
+            ("reasoning_content", reasoning_content), ("refusal", refusal_content),
+        ) if value
+    }
     yield LLMResponse(
         content=text_content or None, tool_calls=parsed_tool_calls or None,
-        raw={"reasoning_content": reasoning_content} if reasoning_content else None,
+        raw=raw or None,
         input_tokens=input_tokens, output_tokens=output_tokens, total_tokens=total_tokens,
         stop_reason=stop_reason,
     )

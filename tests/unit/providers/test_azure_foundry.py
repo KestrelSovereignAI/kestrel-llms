@@ -277,6 +277,7 @@ def test_invalid_config_is_rejected_before_client_creation(route, monkeypatch, o
 
 
 async def test_stateless_schema_and_stream_requests_share_completion_contract(route, wire):
+    wire.reply["choices"][0]["message"]["content"] = '{"status":"ok"}'
     info = foundry.AzureFoundryAdapter.create_provider({
         **route, "api_key": "explicit-key", "deployment_model": "gpt-5-mini",
         "capabilities": {
@@ -729,5 +730,66 @@ async def test_foundry_honors_sdk_reasoning_effort(route, wire, streaming, enabl
             with pytest.raises(ValueError, match="Reasoning control is disabled"):
                 await generate()
             assert not wire.requests
+    finally:
+        await info.client.close()
+
+
+@pytest.mark.parametrize("method", ["get_response", "get_streaming_response", "get_streaming_response_with_tools"])
+@pytest.mark.parametrize(("content", "refusal", "error"), [
+    (None, "test refusal", "refused"),
+    ('{"status":"ok"}', "test refusal", "refused"),
+    (None, None, "typed response"),
+    ('{"status":', None, "typed response"),
+    ('{"status":123}', None, "typed response"),
+])
+async def test_foundry_rejects_invalid_typed_completion(route, wire, method, content, refusal, error):
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key",
+        "capabilities": {"structured_output": "json_schema", "streaming": True},
+    })
+    wire.reply["choices"][0]["message"].update(content=content, refusal=refusal)
+    wire.frames = [chunk({"content": content, "refusal": refusal}), chunk({}, reason="stop")]
+    try:
+        events = []
+        generate = getattr(info.adapter, method)
+        with pytest.raises(LLMProtocolError, match=error):
+            response = generate(info.client, info.model, MESSAGES, response_format=Answer)
+            if method != "get_response":
+                async for item in response:
+                    events.append(item)
+            else:
+                await response
+        assert not any(isinstance(item, LLMResponse) for item in events)
+    finally:
+        await info.client.close()
+
+
+@pytest.mark.parametrize("reason", ["length", "content_filter", "tool_calls"])
+async def test_foundry_typed_output_preserves_native_nonanswer_evidence(route, wire, reason):
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key",
+        "capabilities": {
+            "structured_output": "json_schema", "streaming": True, "tools": True, "streaming_tools": True,
+        },
+    })
+    tools = None
+    if reason == "tool_calls":
+        reply_with_tools(wire, tool_call("{}"))
+        tools = [TOOL]
+    else:
+        wire.reply["choices"][0]["message"]["content"] = '{"status":'
+        wire.reply["choices"][0]["finish_reason"] = reason
+        wire.frames = [chunk({"content": '{"status":'}), chunk({}, reason=reason)]
+    try:
+        result = await info.adapter.get_response(
+            info.client, info.model, MESSAGES, tools=tools, response_format=Answer,
+        )
+        events = [item async for item in info.adapter.get_streaming_response_with_tools(
+            info.client, info.model, MESSAGES, tools=tools, response_format=Answer,
+        )]
+        assert result.stop_reason == events[-1].stop_reason == reason
+        assert result.content == events[-1].content
+        assert result.tool_calls == events[-1].tool_calls
+        assert result.has_tool_calls is (reason == "tool_calls")
     finally:
         await info.client.close()
