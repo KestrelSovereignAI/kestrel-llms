@@ -103,8 +103,8 @@ or `json_schema` for `structured_output`. JSON-object mode supports legacy
 `format="json"`. Typed Pydantic requests require JSON Schema mode.
 The adapter sends `store: false`
 on every Chat Completions request. It keeps separate `reasoning_content`
-in the raw response and drops inline DeepSeek `<think>` blocks from
-message content and visible stream chunks.
+in the raw response and drops a DeepSeek `<think>` block at the start of
+message content, including when its tags span stream chunks.
 [Microsoft DeepSeek tutorial](https://learn.microsoft.com/en-us/azure/foundry/foundry-models/tutorials/get-started-deepseek-r1)
 
 ## Completion contract in 0.2

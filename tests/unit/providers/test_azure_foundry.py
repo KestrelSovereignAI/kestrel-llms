@@ -403,10 +403,10 @@ async def test_streaming_tools_require_an_independent_declaration(route, wire):
 @pytest.mark.parametrize(("parts", "visible"), [
     (["Answer"], "Answer"),
     (["<th", "ink>first ", "<think>nested</thi", "nk> last</thin", "k>A", "nswer"], "Answer"),
-    (["Answer", "<think>unfinished reasoning"], "Answer"),
+    (["<think>unfinished reasoning"], None),
     (["<think>reasoning only</think>"], None),
     (["Answer<thi"], "Answer<thi"),
-    (["Answer", "<think>hidden</thi"], "Answer"),
+    (["<think>hidden</thi"], None),
 ])
 async def test_deepseek_reasoning_does_not_become_content(route, wire, parts, visible):
     info = foundry.AzureFoundryAdapter.create_provider({
@@ -797,20 +797,21 @@ async def test_foundry_typed_output_preserves_native_nonanswer_evidence(route, w
 
 
 @pytest.mark.parametrize("reason", ["stop", "length", None])
-async def test_deepseek_flushes_literal_suffix_on_normal_stop(route, wire, reason):
+@pytest.mark.parametrize("text", ["", "The less-than operator is "])
+async def test_deepseek_flushes_literal_suffix_on_normal_stop(route, wire, reason, text):
     info = foundry.AzureFoundryAdapter.create_provider({
         **route, "api_key": "explicit-key", "capabilities": {"streaming": True},
     })
-    text = "The less-than operator is "
     wire.reply["choices"][0]["message"]["content"] = text + "<"
     wire.reply["choices"][0]["finish_reason"] = reason
     wire.frames = [chunk({"content": text}), chunk({"content": "<"}), chunk({}, reason=reason)]
-    expected = text + "<" if reason == "stop" else text
+    expected = text + "<" if text or reason == "stop" else None
     try:
         result = await info.adapter.get_response(info.client, info.model, MESSAGES)
         events = [item async for item in info.adapter.get_streaming_response(info.client, info.model, MESSAGES)]
         assert result.content == expected
-        assert "".join(events[:-1]) == events[-1].content == expected
+        assert "".join(events[:-1]) == (expected or "")
+        assert events[-1].content == expected
         assert result.stop_reason == events[-1].stop_reason == reason
     finally:
         await info.client.close()
@@ -889,5 +890,27 @@ async def test_foundry_never_sends_ambient_openai_headers_or_url(route, wire, mo
             request.headers,
         )
         assert request.headers["accept"] == request.headers["content-type"] == "application/json"
+    finally:
+        await info.client.close()
+
+
+@pytest.mark.parametrize(("prefix", "answer_chunks"), [
+    ([], ['{"text":"<th', 'ink>example</th', 'ink>"}']),
+    (["<th", "ink>hidden</th", "ink>"], ['{"text":"<think>example</think>"}']),
+    ([], ["Use ", "<thi", "nk>example", "</think>", " literally."]),
+])
+async def test_deepseek_preserves_literal_think_tags(route, wire, prefix, answer_chunks):
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key",
+        "capabilities": {"streaming": True, "structured_output": "json_object"},
+    })
+    wire.reply["choices"][0]["message"]["content"] = "".join(prefix + answer_chunks)
+    wire.frames = [*(chunk({"content": text}) for text in prefix + answer_chunks), chunk({}, reason="stop")]
+    expected = "".join(answer_chunks)
+    try:
+        result = await info.adapter.get_response(info.client, info.model, MESSAGES, format="json")
+        events = [item async for item in info.adapter.get_streaming_response(info.client, info.model, MESSAGES)]
+        assert result.content == expected
+        assert "".join(events[:-1]) == events[-1].content == expected
     finally:
         await info.client.close()

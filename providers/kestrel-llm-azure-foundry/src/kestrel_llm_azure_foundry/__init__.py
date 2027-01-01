@@ -61,35 +61,45 @@ _THINK_TAG = re.compile(r"</?think>")
 
 
 class _DeepSeekContent:
-    """Drop inline thinking while holding back tags that span stream chunks."""
+    """Drop a leading thinking block, including tags split across chunks."""
 
     def __init__(self) -> None:
         self._depth = 0
         self._pending = ""
+        self._reading_answer = False
 
     def feed(self, text: str) -> str:
+        if self._reading_answer:
+            return text
         text = self._pending + text
-        visible = []
+        self._pending = ""
+        if not self._depth:
+            opening_tag = _THINK_TAGS[0]
+            if not text.startswith(opening_tag):
+                if opening_tag.startswith(text):
+                    self._pending = text
+                    return ""
+                self._reading_answer = True
+                return text
+            self._depth = 1
+            text = text[len(opening_tag):]
+
         start = 0
         for tag in _THINK_TAG.finditer(text):
-            if not self._depth:
-                visible.append(text[start:tag.start()])
-            if tag[0] == "<think>":
+            if tag[0] == _THINK_TAGS[0]:
                 self._depth += 1
-            elif self._depth:
+            else:
                 self._depth -= 1
+                if not self._depth:
+                    self._reading_answer = True
+                    return text[tag.end():]
             start = tag.end()
         tail = text[start:]
-        # Only an unfinished tag needs to survive into the next chunk.
+        # Pending reasoning text can only affect parsing if it starts a tag.
         offset = tail.rfind("<")
         if offset >= 0 and any(tag.startswith(tail[offset:]) for tag in _THINK_TAGS):
             self._pending = tail[offset:]
-            tail = tail[:offset]
-        else:
-            self._pending = ""
-        if not self._depth:
-            visible.append(tail)
-        return "".join(visible)
+        return ""
 
     def finish(self) -> str:
         tail, self._pending = self._pending, ""
