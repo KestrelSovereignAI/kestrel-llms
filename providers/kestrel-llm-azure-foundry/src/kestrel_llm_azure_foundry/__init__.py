@@ -94,6 +94,10 @@ class _DeepSeekContent:
             visible.append(tail)
         return "".join(visible)
 
+    def finish(self) -> str:
+        tail, self._pending = self._pending, ""
+        return "" if self._depth else tail
+
 
 class _FoundryOpenAI(openai.AsyncOpenAI):
     @property
@@ -323,8 +327,11 @@ class AzureFoundryAdapter(LLMAdapter):
             context_limit=self.context_window,
         )]
 
-    def _content_filter(self) -> Callable[[str], str] | None:
-        return _DeepSeekContent().feed if self.model_family == "deepseek" else None
+    def _content_filters(self) -> dict[str, Callable[..., str]]:
+        if self.model_family != "deepseek":
+            return {}
+        content = _DeepSeekContent()
+        return {"content_filter": content.feed, "finalize_content": content.finish}
 
     def _request_options(
         self,
@@ -400,7 +407,7 @@ class AzureFoundryAdapter(LLMAdapter):
             ),
         )
         result = to_llm_response(
-            response, strict_tool_calls=True, content_filter=self._content_filter(),
+            response, strict_tool_calls=True, **self._content_filters(),
         )
         if not tools and (result.has_tool_calls or result.stop_reason in {"tool_calls", "function_call"}):
             raise LLMProtocolError("Azure Foundry returned tool evidence without a tool request.")
@@ -421,8 +428,8 @@ class AzureFoundryAdapter(LLMAdapter):
         )
         async with aclosing(stream_text_only(
             client, model, messages, tools, response_format, passthrough_keys=_PASSTHROUGH,
-            content_filter=self._content_filter(), strict_schema=True,
-            capture_refusal=response_format is not None, **options,
+            strict_schema=True, capture_refusal=response_format is not None,
+            **self._content_filters(), **options,
         )) as stream:
             async for item in stream:
                 if isinstance(item, LLMResponse):
@@ -445,8 +452,8 @@ class AzureFoundryAdapter(LLMAdapter):
         stream_completion = stream_with_tool_calls if tools else stream_text_only
         async with aclosing(stream_completion(
             client, model, messages, tools, response_format, passthrough_keys=_PASSTHROUGH,
-            content_filter=self._content_filter(), strict_tool_calls=True, strict_schema=True,
-            capture_refusal=response_format is not None, **options,
+            strict_tool_calls=True, strict_schema=True, capture_refusal=response_format is not None,
+            **self._content_filters(), **options,
         )) as stream:
             async for item in stream:
                 if isinstance(item, LLMResponse):

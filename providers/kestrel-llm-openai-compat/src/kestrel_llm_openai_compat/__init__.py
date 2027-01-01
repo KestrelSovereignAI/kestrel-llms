@@ -226,6 +226,7 @@ def to_llm_response(
     *,
     strict_tool_calls: bool = False,
     content_filter: Optional[ContentFilter] = None,
+    finalize_content: Optional[Callable[[], str]] = None,
 ) -> LLMResponse:
     """Convert a non-streaming SDK response while preserving the raw object.
 
@@ -250,9 +251,13 @@ def to_llm_response(
             _require_unique_tool_ids(tool_calls)
 
     usage = getattr(response, "usage", None)
+    stop_reason = _native_finish_reason(choice)
     content = getattr(message, "content", None)
     if content_filter is not None and isinstance(content, str):
-        content = content_filter(content) or None
+        content = content_filter(content)
+        if stop_reason == "stop" and finalize_content is not None:
+            content += finalize_content()
+        content = content or None
     return LLMResponse(
         content=content,
         tool_calls=tool_calls,
@@ -260,7 +265,7 @@ def to_llm_response(
         input_tokens=getattr(usage, "prompt_tokens", None),
         output_tokens=getattr(usage, "completion_tokens", None),
         total_tokens=getattr(usage, "total_tokens", None),
-        stop_reason=_native_finish_reason(choice),
+        stop_reason=stop_reason,
     )
 
 
@@ -275,6 +280,7 @@ async def stream_with_tool_calls(
     *,
     strict_tool_calls: bool = False,
     content_filter: Optional[ContentFilter] = None,
+    finalize_content: Optional[Callable[[], str]] = None,
     strict_schema: bool = False,
     capture_refusal: bool = False,
     **kwargs: Any,
@@ -377,6 +383,11 @@ async def stream_with_tool_calls(
         ))
     if strict_tool_calls:
         _require_unique_tool_ids(parsed_tool_calls)
+    if stop_reason == "stop" and finalize_content is not None:
+        tail = finalize_content()
+        if tail:
+            text_content += tail
+            yield tail
     raw = {
         key: value for key, value in (
             ("reasoning_content", reasoning_content), ("refusal", refusal_content),

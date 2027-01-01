@@ -405,7 +405,8 @@ async def test_streaming_tools_require_an_independent_declaration(route, wire):
     (["<th", "ink>first ", "<think>nested</thi", "nk> last</thin", "k>A", "nswer"], "Answer"),
     (["Answer", "<think>unfinished reasoning"], "Answer"),
     (["<think>reasoning only</think>"], None),
-    (["Answer<thi"], "Answer"),
+    (["Answer<thi"], "Answer<thi"),
+    (["Answer", "<think>hidden</thi"], "Answer"),
 ])
 async def test_deepseek_reasoning_does_not_become_content(route, wire, parts, visible):
     info = foundry.AzureFoundryAdapter.create_provider({
@@ -791,5 +792,25 @@ async def test_foundry_typed_output_preserves_native_nonanswer_evidence(route, w
         assert result.content == events[-1].content
         assert result.tool_calls == events[-1].tool_calls
         assert result.has_tool_calls is (reason == "tool_calls")
+    finally:
+        await info.client.close()
+
+
+@pytest.mark.parametrize("reason", ["stop", "length", None])
+async def test_deepseek_flushes_literal_suffix_on_normal_stop(route, wire, reason):
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key", "capabilities": {"streaming": True},
+    })
+    text = "The less-than operator is "
+    wire.reply["choices"][0]["message"]["content"] = text + "<"
+    wire.reply["choices"][0]["finish_reason"] = reason
+    wire.frames = [chunk({"content": text}), chunk({"content": "<"}), chunk({}, reason=reason)]
+    expected = text + "<" if reason == "stop" else text
+    try:
+        result = await info.adapter.get_response(info.client, info.model, MESSAGES)
+        events = [item async for item in info.adapter.get_streaming_response(info.client, info.model, MESSAGES)]
+        assert result.content == expected
+        assert "".join(events[:-1]) == events[-1].content == expected
+        assert result.stop_reason == events[-1].stop_reason == reason
     finally:
         await info.client.close()
