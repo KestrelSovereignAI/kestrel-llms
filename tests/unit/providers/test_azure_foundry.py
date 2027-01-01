@@ -5,6 +5,7 @@ import json
 import socket
 import time
 from types import SimpleNamespace
+from typing import Literal, Optional
 from unittest.mock import AsyncMock, Mock, call
 
 import aiohttp
@@ -689,13 +690,13 @@ def test_entra_route_rejects_unapproved_audience(route, monkeypatch):
 
 
 class Detail(BaseModel):
-    note: str | None = Field(default_factory=lambda: None)
-    score: int = Field(default_factory=lambda: 0)
+    note: str | None = None
+    score: int = 0
 
 
 class NestedAnswer(BaseModel):
     entries: list[Detail]
-    fallback: Detail | None = Field(default_factory=lambda: None)
+    fallback: Detail | None = None
 
 
 def test_foundry_strict_schema_normalization_is_opt_in():
@@ -737,9 +738,10 @@ def test_foundry_accepts_property_names_that_match_unsupported_keywords():
         minimum: int
         uniqueItems: list[str]
         oneOf: str
+        default: str
 
     schema = strict_json_schema(KeywordNames)
-    assert schema["required"] == ["format", "minimum", "uniqueItems", "oneOf"]
+    assert schema["required"] == ["format", "minimum", "uniqueItems", "oneOf", "default"]
     assert schema["properties"]["uniqueItems"]["items"] == {"type": "string"}
 
 
@@ -1078,7 +1080,7 @@ async def test_foundry_tool_stream_hands_off_to_one_nonstream_request(route, wir
 ])
 async def test_foundry_rejects_missing_or_extra_properties_in_typed_replies(route, wire, method, content):
     class DefaultedAnswer(NestedAnswer):
-        status: str = Field(default_factory=lambda: "ok")
+        status: str = "ok"
 
     info = foundry.AzureFoundryAdapter.create_provider({
         **route, "api_key": "explicit-key",
@@ -1890,9 +1892,9 @@ async def test_foundry_rejects_discriminated_union_before_request(route, wire, s
 
 
 @pytest.mark.parametrize(("field", "keyword"), [
-    (Field(examples=["example"]), "examples"),
-    (Field(default="example"), "default"),
-], ids=["examples", "default"])
+    (Field(json_schema_extra={"not": {"type": "null"}}), "not"),
+    (Field(json_schema_extra={"allOf": [{"type": "string"}]}), "allOf"),
+], ids=["not", "allOf"])
 def test_foundry_schema_allowlist_refuses_unlisted_keywords(field, keyword):
     from kestrel_llm_openai_compat import strict_json_schema
 
@@ -1904,6 +1906,90 @@ def test_foundry_schema_allowlist_refuses_unlisted_keywords(field, keyword):
     assert "UnlistedKeyword" in str(caught.value)
     assert '$["properties"]["text"]' in str(caught.value)
     assert f"'{keyword}'" in str(caught.value)
+
+
+class WithDefault(BaseModel):
+    status: str = "OK"
+    note: Optional[str] = None
+
+
+class WithLiteral(BaseModel):
+    status: Literal["fixed"]
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["get_response", "typed-stream"])
+@pytest.mark.parametrize(("model", "valid", "invalid"), [
+    (WithDefault, '{"status":"OK","note":null}', '{"note":null}'),
+    (WithLiteral, '{"status":"fixed"}', '{"status":"other"}'),
+], ids=["plain-defaults", "single-value-literal"])
+async def test_foundry_normalizes_defaults_and_literals_without_weakening_validation(
+    route, wire, streaming, model, valid, invalid,
+):
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key",
+        "capabilities": {"structured_output": "json_schema", "streaming": True},
+    })
+
+    async def complete(content):
+        wire.reply["choices"][0]["message"]["content"] = content
+        wire.frames = [chunk({"content": content}, reason="stop")]
+        if streaming:
+            events = [event async for event in info.adapter.get_streaming_response(
+                info.client, info.model, MESSAGES, response_format=model,
+            )]
+            return events[-1]
+        return await info.adapter.get_response(info.client, info.model, MESSAGES, response_format=model)
+
+    try:
+        assert (await complete(valid)).content == valid
+        [request] = wire.requests
+        schema = json.loads(request.content)["response_format"]["json_schema"]["schema"]
+        assert "status" in schema["required"]
+        assert all("default" not in field for field in schema["properties"].values())
+        if model is WithLiteral:
+            assert "const" not in schema["properties"]["status"]
+            assert schema["properties"]["status"]["enum"] == ["fixed"]
+        else:
+            assert schema["required"] == ["status", "note"]
+        with pytest.raises(LLMProtocolError, match="invalid typed response"):
+            await complete(invalid)
+        assert json.loads(wire.requests[-1].content)["response_format"]["json_schema"]["schema"] == schema
+    finally:
+        await info.client.close()
+
+
+def test_foundry_strict_schema_removes_only_unneeded_annotations():
+    from kestrel_llm_openai_compat import strict_json_schema
+
+    class AnnotatedStatus(BaseModel):
+        status: str = Field(
+            default="OK", description="Result status", title="Status",
+            json_schema_extra={
+                "examples": ["OK"], "$comment": "Status output",
+                "deprecated": True, "readOnly": True, "writeOnly": False,
+            },
+        )
+
+    schema = strict_json_schema(AnnotatedStatus)
+    assert schema["properties"]["status"] == {
+        "type": "string", "description": "Result status", "title": "Status",
+    }
+    assert schema["required"] == ["status"]
+
+
+def test_foundry_const_normalization_preserves_an_existing_enum():
+    from kestrel_llm_openai_compat import strict_json_schema
+
+    class CompatibleEnum(BaseModel):
+        status: Literal["fixed"] = Field(json_schema_extra={"enum": ["fixed", "other"]})
+
+    class ConflictingEnum(BaseModel):
+        status: Literal[True] = Field(json_schema_extra={"enum": [1]})
+
+    schema = strict_json_schema(CompatibleEnum)
+    assert schema["properties"]["status"]["enum"] == ["fixed"]
+    with pytest.raises(ValueError, match=r"ConflictingEnum.*'const'.*'enum'.*status"):
+        strict_json_schema(ConflictingEnum)
 
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["get_response", "typed-stream"])

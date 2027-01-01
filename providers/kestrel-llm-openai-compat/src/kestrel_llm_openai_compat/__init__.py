@@ -113,6 +113,12 @@ _AZURE_STRICT_SCHEMA_KEYWORDS = frozenset({
     "type", "properties", "required", "additionalProperties", "items",
     "enum", "anyOf", "$ref", "$defs", "description", "title",
 })
+# These annotations do not participate in JSON Schema validation.
+_AZURE_STRICT_SCHEMA_OMITTED_ANNOTATIONS = frozenset({
+    "default", "examples", "$comment", "deprecated", "readOnly", "writeOnly",
+})
+# A singleton enum requires exactly the same JSON value as const.
+_AZURE_STRICT_SCHEMA_SINGLETON_REWRITES = {"const": "enum"}
 
 
 def _schema_nodes(
@@ -144,6 +150,33 @@ def _normalize_strict_schema_node(schema: Dict[str, Any]) -> None:
         schema["required"] = list(schema.get("properties", {}))
 
 
+def _schema_location(path: tuple[str | int, ...]) -> str:
+    return "$" + "".join(f"[{json.dumps(part)}]" for part in path)
+
+
+def _normalize_schema_keywords(
+    schema: Dict[str, Any], model_name: str, path: tuple[str | int, ...],
+) -> None:
+    for keyword in _AZURE_STRICT_SCHEMA_OMITTED_ANNOTATIONS:
+        schema.pop(keyword, None)
+    for source, target in _AZURE_STRICT_SCHEMA_SINGLETON_REWRITES.items():
+        if source not in schema:
+            continue
+        value = schema[source]
+        if target in schema:
+            # Dropping an existing enum is safe only if it permits the constant.
+            existing = schema[target]
+            literal = json.dumps(value, sort_keys=True)
+            if not isinstance(existing, list) or not any(
+                json.dumps(candidate, sort_keys=True) == literal for candidate in existing
+            ):
+                raise ValueError(
+                    f"{model_name} cannot normalize {source!r} alongside {target!r} at {_schema_location(path)}. "
+                    "Use a single enum constraint."
+                )
+        schema[target] = [schema.pop(source)]
+
+
 def strict_json_schema(response_format: Type[BaseModel]) -> Dict[str, Any]:
     """Build the strict Chat Completions schema with an explicit object root."""
     schema = response_format.model_json_schema()
@@ -162,12 +195,13 @@ def strict_json_schema(response_format: Type[BaseModel]) -> Dict[str, Any]:
         )
     nodes = list(_schema_nodes(schema))
     for node, path in nodes:
+        _normalize_schema_keywords(node, response_format.__name__, path)
         for keyword in node:
             if keyword not in _AZURE_STRICT_SCHEMA_KEYWORDS:
-                location = "$" + "".join(f"[{json.dumps(part)}]" for part in path)
                 raise ValueError(
                     f"{response_format.__name__} has unsupported Azure strict JSON Schema "
-                    f"keyword {keyword!r} at {location}. Remove the constraint or check it after the reply."
+                    f"keyword {keyword!r} at {_schema_location(path)}. "
+                    "Remove the constraint or check it after the reply."
                 )
     for node, _ in nodes:
         _normalize_strict_schema_node(node)
