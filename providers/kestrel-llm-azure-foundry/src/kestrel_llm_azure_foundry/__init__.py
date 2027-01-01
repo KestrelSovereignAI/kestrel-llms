@@ -337,6 +337,12 @@ class AzureFoundryAdapter(LLMAdapter):
     def provider_capabilities(self) -> ProviderCapabilities:
         return self._capabilities
 
+    def contract_features(self) -> frozenset[str]:
+        caps = self._capabilities
+        if caps.supports_streaming and caps.structured_output_mode == StructuredOutputMode.JSON_SCHEMA:
+            return frozenset({"streaming_structured_output"})
+        return super().contract_features()
+
     async def list_models(self, client: _FoundryClient) -> list[ModelInfo]:
         return [ModelInfo(
             id=self.model,

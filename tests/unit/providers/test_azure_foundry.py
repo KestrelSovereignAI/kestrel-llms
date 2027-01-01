@@ -1021,3 +1021,19 @@ async def test_foundry_rejects_legacy_function_call_evidence_with_stop(route, wi
         assert not events
     finally:
         await info.client.close()
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("structured", ["none", "json_object", "json_schema"])
+async def test_foundry_typed_streaming_contract_feature_requires_both_capabilities(route, wire, streaming, structured):
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key",
+        "capabilities": {"streaming": streaming, "structured_output": structured},
+    })
+    try:
+        assert ("streaming_structured_output" in info.adapter.contract_features()) is (
+            streaming and structured == "json_schema"
+        )
+        assert not wire.requests
+    finally:
+        await info.client.close()
