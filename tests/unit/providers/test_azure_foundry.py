@@ -1534,3 +1534,46 @@ async def test_foundry_rejects_implicit_or_conflicting_credentials_at_load(route
     finally:
         if info is not None:
             await info.client.close()
+
+
+@pytest.mark.parametrize("entra", [False, True], ids=["key", "entra"])
+async def test_foundry_all_completion_requests_stay_at_route_boundary(route, wire, monkeypatch, entra):
+    monkeypatch.setenv(
+        "OPENAI_CUSTOM_HEADERS",
+        "Authorization: Bearer unrelated-test-credential\nX-Proxy-Token: unrelated-test-proxy-token",
+    )
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://unrelated.example.invalid/v1/")
+    monkeypatch.setenv("OPENAI_API_KEY", "unrelated-test-key")
+    settings = {"api_key": "route-test-key"}
+    expected = "Bearer route-test-key"
+    if entra:
+        settings = {"entra_credential": "default_chain"}
+        expected = "Bearer route-test-token"
+        credential = SimpleNamespace(
+            get_token=AsyncMock(return_value=AccessToken("route-test-token", int(time.time()) + 1000)),
+            close=AsyncMock(),
+        )
+        monkeypatch.setattr(foundry, "DefaultAzureCredential", lambda: credential)
+
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, **settings, "capabilities": {"streaming": True, "tools": True, "streaming_tools": True},
+    })
+    try:
+        assert (await info.adapter.get_response(info.client, info.model, MESSAGES)).content == "owned text"
+        plain = [item async for item in info.adapter.get_streaming_response(info.client, info.model, MESSAGES)]
+        assert plain[-1].stop_reason == "stop"
+        tool_turn = [item async for item in info.adapter.get_streaming_response_with_tools(
+            info.client, info.model, MESSAGES, tools=[TOOL],
+        )]
+        assert tool_turn[-1].has_tool_calls
+        configured = httpx2.URL(route["base_url"])
+        assert len(wire.requests) == 3
+        for request in wire.requests:
+            assert (request.url.scheme, request.url.host, request.url.port) == (
+                configured.scheme, configured.host, configured.port,
+            )
+            assert request.url.path == configured.path.rstrip("/") + "/chat/completions"
+            assert request.headers.get_list("authorization") == [expected]
+            assert "x-proxy-token" not in request.headers
+    finally:
+        await info.client.close()
