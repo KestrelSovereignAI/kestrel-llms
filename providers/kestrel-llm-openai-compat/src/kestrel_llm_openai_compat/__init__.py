@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from contextlib import aclosing
 from typing import (
@@ -194,6 +195,13 @@ def _reject_json_constant(_value: str) -> Any:
     raise ValueError("Non-JSON tool argument constant.")
 
 
+def _finite_json_float(value: str) -> float:
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise ValueError("Non-finite tool argument number.")
+    return parsed
+
+
 def _tool_call(call_id: Any, name: Any, arguments: Any, *, strict: bool = False) -> ToolCall:
     """Decode one complete native call without repairing malformed evidence."""
     if any(type(value) is not str or not value for value in (call_id, name)):
@@ -206,6 +214,7 @@ def _tool_call(call_id: Any, name: Any, arguments: Any, *, strict: bool = False)
         if strict:
             parsed = json.loads(
                 arguments, object_pairs_hook=_unique_json_object, parse_constant=_reject_json_constant,
+                parse_float=_finite_json_float,
             )
         else:
             parsed = json.loads(arguments)

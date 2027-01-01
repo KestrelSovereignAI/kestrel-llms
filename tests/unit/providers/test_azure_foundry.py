@@ -814,3 +814,33 @@ async def test_deepseek_flushes_literal_suffix_on_normal_stop(route, wire, reaso
         assert result.stop_reason == events[-1].stop_reason == reason
     finally:
         await info.client.close()
+
+
+@pytest.mark.parametrize("arguments", ['{"nested":[-1e309]}', '{"value":1e309}'])
+async def test_foundry_rejects_tool_arguments_that_overflow(tool_route, wire, arguments):
+    info = tool_route
+    reply_with_tools(wire, tool_call(arguments))
+    with pytest.raises(LLMProtocolError, match="valid JSON"):
+        await info.adapter.get_response(info.client, info.model, MESSAGES, tools=[TOOL])
+    events = []
+    with pytest.raises(LLMProtocolError, match="valid JSON"):
+        async for item in info.adapter.get_streaming_response_with_tools(
+            info.client, info.model, MESSAGES, tools=[TOOL],
+        ):
+            events.append(item)
+    assert not any(isinstance(item, LLMResponse) for item in events)
+
+
+async def test_finite_tool_argument_check_is_opt_in(tool_route, wire):
+    import math
+
+    from kestrel_llm_openai_compat import to_llm_response
+
+    info = tool_route
+    reply_with_tools(wire, tool_call('{"value":1e309}'))
+    native = await info.client.chat.completions.create(model=info.model, messages=MESSAGES, tools=[TOOL])
+    assert math.isinf(to_llm_response(native).tool_calls[0].arguments["value"])
+
+    reply_with_tools(wire, tool_call('{"value":-1e300}'))
+    result = await info.adapter.get_response(info.client, info.model, MESSAGES, tools=[TOOL])
+    assert result.tool_calls[0].arguments == {"value": -1e300}
