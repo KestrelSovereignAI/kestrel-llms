@@ -1977,3 +1977,20 @@ async def test_foundry_managed_identity_builds_container_apps_platform_credentia
         assert isinstance(credential._credential, AppServiceCredential)
     finally:
         await info.client.close()
+
+
+@pytest.mark.parametrize("model", [
+    "gpt-image-1", "gpt-4o-realtime-preview", "gpt-audio-mini", "gpt-4o-transcribe", "gpt-4o-mini-tts",
+], ids=["image", "realtime", "audio", "transcribe", "tts"])
+async def test_foundry_refuses_specialized_gpt_deployment_models_at_load(route, wire, model):
+    info = None
+    try:
+        with pytest.raises(ValueError, match="deployment_model.*Chat Completions") as caught:
+            info = foundry.AzureFoundryAdapter.create_provider({
+                **route, "api_key": "explicit-key", "deployment_model": model,
+            })
+        assert model in str(caught.value)
+        assert not wire.requests
+    finally:
+        if info is not None:
+            await info.client.close()

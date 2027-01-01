@@ -227,6 +227,11 @@ def _model_family(config: dict[str, Any]) -> str:
     if isinstance(deployed_model, str):
         model = deployed_model.casefold()
         if re.fullmatch(r"gpt-[a-z0-9._-]+", model):
+            # Specialized GPT families are outside this text Chat Completions route.
+            if re.search(r"-(?:image|realtime|audio|transcribe|tts)(?:-|$)", model):
+                raise ValueError(
+                    f"Azure Foundry deployment_model {deployed_model!r} is unsupported by the text Chat Completions route."
+                )
             return "gpt"
         if model in {"deepseek-v4-flash", "deepseek-v4-pro"}:
             return "deepseek"
