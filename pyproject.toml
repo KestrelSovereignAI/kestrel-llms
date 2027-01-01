@@ -10,6 +10,7 @@ dependencies = [
     "kestrel-llm-kimi>=0.2.0,<1",
     "kestrel-llm-vertex>=0.2.0,<1",
     "kestrel-llm-bedrock>=0.2.0,<1",
+    "kestrel-llm-azure-foundry>=0.2.0,<1",
 ]
 
 [dependency-groups]
@@ -30,6 +31,7 @@ kestrel-llm-xai = { workspace = true }
 kestrel-llm-kimi = { workspace = true }
 kestrel-llm-vertex = { workspace = true }
 kestrel-llm-bedrock = { workspace = true }
+kestrel-llm-azure-foundry = { workspace = true }
 kestrel-llm-openai-compat = { workspace = true }
 
 [tool.uv.workspace]

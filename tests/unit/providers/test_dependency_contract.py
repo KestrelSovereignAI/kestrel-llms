@@ -12,7 +12,14 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
 GROUP = "kestrel_sovereign.llm_providers"
-PROVIDERS = {"deepseek": "deepseek", "xai": "xai", "kimi": "kimi", "vertex": "vertex_ai", "bedrock": "bedrock"}
+PROVIDERS = {
+    "deepseek": "deepseek",
+    "xai": "xai",
+    "kimi": "kimi",
+    "vertex": "vertex_ai",
+    "bedrock": "bedrock",
+    "azure-foundry": "azure_foundry",
+}
 PACKAGES = ["kestrel-llm-" + name for name in [*PROVIDERS, "openai-compat"]] + ["kestrel-llms"]
 
 
@@ -33,13 +40,15 @@ def requires_floor(requirement, minimum):
 def test_every_published_package_requires_the_completion_contract(package):
     project = manifest(package)["project"]
     assert project["name"] == package
-    assert project["version"] == "0.2.0"
+    assert Version("0.2.0") <= Version(project["version"]) < Version("0.3.0")
     requires_floor(requirements(project)["kestrel-sovereign-sdk"], "0.49.0")
 
 
 @pytest.mark.parametrize("package", [None, *PACKAGES])
 def test_core_is_not_a_production_or_workspace_dependency(package):
-    assert "kestrel-sovereign" not in requirements(manifest(package)["project"])
+    deps = requirements(manifest(package)["project"])
+    assert "kestrel-sovereign" not in deps
+    assert ("azure-identity" in deps) == (package == "kestrel-llm-azure-foundry")
 
 
 @pytest.mark.parametrize("provider,entry_point", PROVIDERS.items())
@@ -47,11 +56,14 @@ def test_provider_metadata_preserves_its_entry_point_and_tested_native_floor(pro
     project = manifest("kestrel-llm-" + provider)["project"]
     deps = requirements(project)
     assert list(project["entry-points"][GROUP]) == [entry_point]
-    if provider in {"deepseek", "xai", "kimi"}:
+    if provider in {"deepseek", "xai", "kimi", "azure-foundry"}:
         requires_floor(deps["openai"], "3.46.0")
         requires_floor(deps["kestrel-llm-openai-compat"], "0.2.0")
         assert "0.2.99" in deps["kestrel-llm-openai-compat"].specifier
         assert "0.3.0" not in deps["kestrel-llm-openai-compat"].specifier
+        if provider == "azure-foundry":
+            requires_floor(deps["azure-identity"], "1.27.1")
+            requires_floor(deps["kestrel-llm-openai-compat"], "0.2.1")
     elif provider == "vertex":
         requires_floor(deps["google-genai"], "2.34.0")
         requires_floor(deps["httpx2"], "2.16.0")
@@ -119,6 +131,14 @@ async def test_installed_entry_points_load_and_build_their_native_clients(monkey
         config = {"api_key": "owned-entry-point-key"}
         if provider == "bedrock":
             config = {"region": "us-east-1", "aws_access_key_id": "owned-access", "aws_secret_access_key": "owned-secret"}
+        if provider == "azure-foundry":
+            config.update(
+                base_url="https://kestrel-unit-no-such-resource.openai.azure.com/openai/v1/",
+                model="owned-deployment",
+                deployment_model="gpt-5-mini",
+                deployment_type="Standard",
+                context_window=4096,
+            )
         info = adapter_type.create_provider(config)
         try:
             assert info.name == entry_name + ":api"

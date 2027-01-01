@@ -479,16 +479,35 @@ def test_provider_plugins_declare_capabilities(
     assert capabilities.notes
 
 
-@pytest.mark.parametrize(
-    ("module_name", "class_name"),
-    [
-        ("kestrel_llm_deepseek", "DeepSeekAdapter"),
-        ("kestrel_llm_xai", "XAIAdapter"),
-        ("kestrel_llm_kimi", "KimiAdapter"),
-    ],
-)
-async def test_openai_compatible_plugins_stream_with_tools(module_name, class_name, native_peer):
-    adapter = getattr(__import__(module_name), class_name)()
+@pytest.fixture(params=[
+    ("kestrel_llm_deepseek", "DeepSeekAdapter"),
+    ("kestrel_llm_xai", "XAIAdapter"),
+    ("kestrel_llm_kimi", "KimiAdapter"),
+    pytest.param(("kestrel_llm_azure_foundry", "AzureFoundryAdapter"), id="azure_foundry"),
+])
+async def compatible_adapter(request):
+    module_name, class_name = request.param
+    adapter_type = getattr(__import__(module_name), class_name)
+    if module_name == "kestrel_llm_azure_foundry":
+        info = adapter_type.create_provider({
+            "base_url": "https://kestrel-unit-no-such-resource.openai.azure.com/openai/v1/",
+            "api_key": "owned-key",
+            "model": "model",
+            "deployment_model": "DeepSeek-V4-Flash",
+            "deployment_type": "Standard",
+            "context_window": 4096,
+            "capabilities": {"streaming": True, "tools": True, "streaming_tools": True},
+        })
+        try:
+            yield info.adapter, module_name
+        finally:
+            await info.client.close()
+    else:
+        yield adapter_type(), module_name
+
+
+async def test_openai_compatible_plugins_stream_with_tools(compatible_adapter, native_peer):
+    adapter, module_name = compatible_adapter
     frames = [
         chunk({"reasoning_content": "Need health. "}),
         chunk({"reasoning_content": "Use lookup."}),
@@ -550,18 +569,8 @@ async def test_openai_compatible_plugins_stream_with_tools(module_name, class_na
         assert "reasoning_content" not in captured_kwargs["messages"][0]
 
 
-@pytest.mark.parametrize(
-    ("module_name", "class_name"),
-    [
-        ("kestrel_llm_deepseek", "DeepSeekAdapter"),
-        ("kestrel_llm_xai", "XAIAdapter"),
-        ("kestrel_llm_kimi", "KimiAdapter"),
-    ],
-)
-async def test_openai_compatible_plugins_get_response_normalizes_tool_history(
-    module_name, class_name, native_peer,
-):
-    adapter = getattr(__import__(module_name), class_name)()
+async def test_openai_compatible_plugins_get_response_normalizes_tool_history(compatible_adapter, native_peer):
+    adapter, module_name = compatible_adapter
     payload = openai_response().model_dump(mode="json")
     payload["choices"][0]["message"]["content"] = "done"
     payload["usage"] = {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7}
