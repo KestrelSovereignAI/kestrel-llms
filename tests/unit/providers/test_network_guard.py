@@ -1,9 +1,11 @@
 """Exercise the shared guard through transports, resolvers, and sockets."""
 
+import asyncio
 import ipaddress
 import re
 import socket
 import sys
+from contextlib import contextmanager
 
 import aiohttp
 import httpx
@@ -13,14 +15,22 @@ import pytest
 
 UNMOCKED_HOST = "unmocked.example.invalid"
 TEST_NET_ADDRESS = "192.0.2.1"
+TEST_NET_IPV6_ADDRESS = "2001:db8::1"
 
 
+@contextmanager
 def blocked(operation, host):
     message = (
         rf"test_network_guard\.py::test_.* blocked external network via {re.escape(operation)} "
         rf"for '{re.escape(host)}'\. Install a mock transport\."
     )
-    return pytest.raises(pytest.fail.Exception, match=message)
+    with pytest.raises(pytest.fail.Exception, match=message):
+        try:
+            yield
+        except BaseExceptionGroup as group:
+            if len(group.exceptions) != 1:
+                raise
+            raise group.exceptions[0] from group
 
 
 @pytest.mark.parametrize("library", [httpx, httpx2], ids=["httpx", "httpx2"])
@@ -43,7 +53,49 @@ async def test_network_guard_blocks_aiohttp():
             await client.get(f"http://{UNMOCKED_HOST}/")
 
 
-@pytest.mark.parametrize("host", [TEST_NET_ADDRESS, "2001:db8::1"])
+@pytest.mark.parametrize("library", [httpx, httpx2, aiohttp], ids=["httpx", "httpx2", "aiohttp"])
+@pytest.mark.parametrize("host", [TEST_NET_ADDRESS, TEST_NET_IPV6_ADDRESS])
+async def test_network_guard_blocks_async_numeric_http(library, host):
+    url_host = f"[{host}]" if ":" in host else host
+    client_type = aiohttp.ClientSession if library is aiohttp else library.AsyncClient
+    async with client_type(trust_env=False) as client:
+        with blocked("asyncio.sock_connect", host):
+            await client.get(f"http://{url_host}/")
+
+
+async def test_network_guard_blocks_loop_sock_connect():
+    with socket.socket() as sock:
+        sock.setblocking(False)
+        with blocked("asyncio.sock_connect", TEST_NET_ADDRESS):
+            await asyncio.get_running_loop().sock_connect(sock, (TEST_NET_ADDRESS, 443))
+
+
+async def test_network_guard_permits_loop_sock_connect_to_localhost():
+    with socket.socket() as listener, socket.socket() as writer:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        writer.setblocking(False)
+        await asyncio.get_running_loop().sock_connect(writer, ("localhost", listener.getsockname()[1]))
+        assert writer.getpeername() == listener.getsockname()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows ProactorEventLoop")
+def test_network_guard_blocks_windows_proactor_connect():
+    async def connect():
+        loop = asyncio.get_running_loop()
+        address = (TEST_NET_ADDRESS, 443)
+        with socket.socket() as sock:
+            sock.setblocking(False)
+            with blocked("asyncio.sock_connect", TEST_NET_ADDRESS):
+                await loop.sock_connect(sock, address)
+            with blocked("asyncio.IocpProactor.connect", TEST_NET_ADDRESS):
+                await loop._proactor.connect(sock, address)
+
+    with asyncio.Runner(loop_factory=asyncio.ProactorEventLoop) as runner:
+        runner.run(connect())
+
+
+@pytest.mark.parametrize("host", [TEST_NET_ADDRESS, TEST_NET_IPV6_ADDRESS])
 def test_network_guard_blocks_create_connection(host):
     with blocked("socket.getaddrinfo", host):
         socket.create_connection((host, 443), timeout=1)
