@@ -5,8 +5,8 @@ import os
 import socket
 import sys
 import urllib.request
-from asyncio.proactor_events import BaseProactorEventLoop
-from asyncio.selector_events import BaseSelectorEventLoop
+from asyncio.proactor_events import BaseProactorEventLoop, _ProactorDatagramTransport
+from asyncio.selector_events import BaseSelectorEventLoop, _SelectorDatagramTransport
 
 import pytest
 
@@ -162,6 +162,28 @@ def block_external_network(monkeypatch, request):
     for loop_type in (BaseSelectorEventLoop, BaseProactorEventLoop):
         guard_loop_operations(loop_type)
 
+    def guard_datagram_transport(transport_type):
+        native_sendto = transport_type.sendto
+
+        def sendto(transport, data, addr=None):
+            sock = transport.get_extra_info("socket")
+            try:
+                peer = sock.getpeername()
+            except OSError:
+                peer = None
+            if peer is not None:
+                check_socket_address(sock, "asyncio.DatagramTransport.sendto", peer)
+
+            destination = addr if addr is not None else transport._address or transport.get_extra_info("peername")
+            if destination is not None and destination != peer:
+                check_socket_address(sock, "asyncio.DatagramTransport.sendto", destination)
+            return native_sendto(transport, data, addr)
+
+        monkeypatch.setattr(transport_type, "sendto", sendto)
+
+    guard_datagram_transport(_SelectorDatagramTransport)
+    guard_datagram_transport(_ProactorDatagramTransport)
+
     if sys.platform == "win32":
         native_proactor_connect = IocpProactor.connect
         native_proactor_sendto = IocpProactor.sendto
@@ -183,3 +205,20 @@ def block_external_network(monkeypatch, request):
     monkeypatch.setattr(socket, "gethostbyname_ex", gethostbyname_ex)
     monkeypatch.setattr(socket, "gethostbyaddr", gethostbyaddr)
     monkeypatch.setattr(socket, "getnameinfo", getnameinfo)
+
+    try:
+        from aiohttp import connector, resolver
+    except ModuleNotFoundError as exc:
+        if exc.name != "aiohttp":
+            raise
+        return
+
+    monkeypatch.setattr(connector, "DefaultResolver", resolver.ThreadedResolver)
+
+    async def resolve_without_cares(self, host, port=0, family=socket.AF_INET):
+        loopback_host(host, "aiohttp.AsyncResolver.resolve", allow_localhost=True)
+        return await resolver.ThreadedResolver(loop=self._loop).resolve(host, port, family)
+
+    monkeypatch.setattr(resolver.AsyncResolver, "resolve", resolve_without_cares)
+    # AsyncResolver can assign this fallback directly to an instance's resolve method.
+    monkeypatch.setattr(resolver.AsyncResolver, "_resolve_with_query", resolve_without_cares)

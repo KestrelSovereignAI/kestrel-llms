@@ -101,8 +101,20 @@ def test_workspace_installs_every_vendor_sdk_through_its_code_packages():
     assert "override-dependencies" not in data["tool"]["uv"]
 
 
+def locked_packages():
+    return tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))["package"]
+
+
+def test_locked_cares_packages_require_network_guard_review():
+    names = {canonicalize_name(package["name"]) for package in locked_packages()}
+    cares_packages = names & {"aiodns", "pycares"}
+    assert not cares_packages, (
+        f"uv.lock lists {', '.join(sorted(cares_packages))}. Re-check the network guard before adding it."
+    )
+
+
 def test_lock_uses_the_normal_public_sdk_without_core():
-    packages = tomllib.loads((ROOT / "uv.lock").read_text())["package"]
+    packages = locked_packages()
     assert not any(canonicalize_name(p["name"]) == "kestrel-sovereign" for p in packages)
     sdk, = [p for p in packages if canonicalize_name(p["name"]) == "kestrel-sovereign-sdk"]
     assert Version(sdk["version"]) >= Version("0.49.0")
