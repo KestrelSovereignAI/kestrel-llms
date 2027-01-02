@@ -7,6 +7,8 @@ import re
 import socket
 import sys
 import urllib.request
+from asyncio.proactor_events import _ProactorDatagramTransport
+from asyncio.selector_events import _SelectorDatagramTransport
 from contextlib import contextmanager
 from importlib.util import find_spec
 from types import SimpleNamespace
@@ -109,6 +111,48 @@ async def test_network_guard_checks_loop_sock_sendto_destination():
             await loop.sock_sendto(writer, b"x", (TEST_NET_ADDRESS, 443))
         assert await loop.sock_sendto(writer, b"x", reader.getsockname()) == 1
         assert reader.recv(1) == b"x"
+
+
+async def test_network_guard_blocks_datagram_transport_sendto(monkeypatch):
+    loop = asyncio.get_running_loop()
+    errors = []
+    monkeypatch.setattr(loop, "call_exception_handler", errors.append)
+    transport, _ = await loop.create_datagram_endpoint(asyncio.DatagramProtocol, local_addr=("127.0.0.1", 0))
+    try:
+        with blocked("asyncio.DatagramTransport.sendto", TEST_NET_ADDRESS):
+            transport.sendto(b"x", (TEST_NET_ADDRESS, 9))
+    finally:
+        transport.close()
+        assert not errors, "Datagram send was reported to the loop exception handler"
+
+
+@pytest.mark.parametrize(
+    "transport_type", [_SelectorDatagramTransport, _ProactorDatagramTransport], ids=["selector", "proactor"],
+)
+def test_network_guard_blocks_connected_datagram_transport_peer(transport_type):
+    # Calling sendto on a disconnected stub exercises both class wrappers without native I/O.
+    peer = (TEST_NET_ADDRESS, 9)
+    extra = {"socket": SimpleNamespace(family=socket.AF_INET), "peername": peer}
+    transport = SimpleNamespace(_address=peer, _conn_lost=1, get_extra_info=extra.get)
+    with blocked("asyncio.DatagramTransport.sendto", TEST_NET_ADDRESS):
+        transport_type.sendto(transport, b"x")
+
+
+@pytest.mark.parametrize("connected", [False, True], ids=["unconnected", "connected"])
+async def test_network_guard_delivers_loopback_datagrams(connected):
+    loop = asyncio.get_running_loop()
+    with socket.socket(type=socket.SOCK_DGRAM) as receiver:
+        receiver.bind(("127.0.0.1", 0))
+        receiver.setblocking(False)
+        destination = receiver.getsockname()
+        endpoints = {"remote_addr": destination} if connected else {"local_addr": ("127.0.0.1", 0)}
+        transport, _ = await loop.create_datagram_endpoint(asyncio.DatagramProtocol, **endpoints)
+        try:
+            transport.sendto(b"x", None if connected else destination)
+            data, _ = await asyncio.wait_for(loop.sock_recvfrom(receiver, 1), timeout=1)
+            assert data == b"x"
+        finally:
+            transport.close()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="requires Windows ProactorEventLoop")

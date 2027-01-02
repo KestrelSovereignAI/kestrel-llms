@@ -5,8 +5,8 @@ import os
 import socket
 import sys
 import urllib.request
-from asyncio.proactor_events import BaseProactorEventLoop
-from asyncio.selector_events import BaseSelectorEventLoop
+from asyncio.proactor_events import BaseProactorEventLoop, _ProactorDatagramTransport
+from asyncio.selector_events import BaseSelectorEventLoop, _SelectorDatagramTransport
 
 import pytest
 
@@ -161,6 +161,21 @@ def block_external_network(monkeypatch, request):
 
     for loop_type in (BaseSelectorEventLoop, BaseProactorEventLoop):
         guard_loop_operations(loop_type)
+
+    def guard_datagram_transport(transport_type):
+        native_sendto = transport_type.sendto
+
+        def sendto(transport, data, addr=None):
+            destination = addr if addr is not None else transport._address or transport.get_extra_info("peername")
+            if destination is not None:
+                sock = transport.get_extra_info("socket")
+                check_socket_address(sock, "asyncio.DatagramTransport.sendto", destination)
+            return native_sendto(transport, data, addr)
+
+        monkeypatch.setattr(transport_type, "sendto", sendto)
+
+    guard_datagram_transport(_SelectorDatagramTransport)
+    guard_datagram_transport(_ProactorDatagramTransport)
 
     if sys.platform == "win32":
         native_proactor_connect = IocpProactor.connect
