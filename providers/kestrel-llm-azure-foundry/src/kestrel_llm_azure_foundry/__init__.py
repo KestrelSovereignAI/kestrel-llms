@@ -238,6 +238,22 @@ def _model_family(config: dict[str, Any]) -> str:
     raise ValueError("Azure Foundry deployment_model must be gpt-*, DeepSeek-V4-Flash, or DeepSeek-V4-Pro.")
 
 
+def _messages_mention_json(messages: list[dict[str, Any]]) -> bool:
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, str) and "json" in content.casefold():
+            return True
+        if isinstance(content, (list, tuple)) and any(
+            isinstance(part, Mapping)
+            and part.get("type") == "text"
+            and isinstance(text := part.get("text"), str)
+            and "json" in text.casefold()
+            for part in content
+        ):
+            return True
+    return False
+
+
 def _deployment_capabilities(
     config: dict[str, Any], deployment_type: str,
 ) -> ProviderCapabilities:
@@ -540,6 +556,8 @@ class AzureFoundryAdapter(LLMAdapter):
             raise ValueError("JSON Schema structured output is disabled for this Azure Foundry deployment.")
         if format == "json" and caps.structured_output_mode == StructuredOutputMode.NONE:
             raise ValueError("JSON object structured output is disabled for this Azure Foundry deployment.")
+        if format == "json" and response_format is None and not _messages_mention_json(messages):
+            raise ValueError("Azure Foundry requires the messages to mention JSON when using format='json'.")
         if any(
             part.get("type") == "image_url"
             for msg in messages

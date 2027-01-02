@@ -112,7 +112,8 @@ to false. Image attachments are unavailable on this route. Configuring
 leaving `streaming_tools` disabled sends tool turns as non-streaming requests.
 Choose `none` (default), `json_object`,
 or `json_schema` for `structured_output`. JSON-object mode supports
-`format="json"` on streaming and non-streaming requests. Typed Pydantic
+`format="json"` on streaming and non-streaming requests when a message's
+text mentions JSON, as Azure requires. Typed Pydantic
 requests require JSON Schema mode.
 Foundry omits validation-neutral annotations and sends single-value literals as
 single-member enums. It rejects other unlisted schema keywords before sending a

@@ -28,6 +28,7 @@ class Answer(BaseModel):
 
 
 MESSAGES = [{"role": "user", "content": "Status?"}]
+JSON_MESSAGES = [{"role": "user", "content": "Reply in JSON"}]
 TOOL = {"type": "function", "function": {"name": "record"}}
 TEST_RESOURCE = "kestrel-unit-no-such-resource"
 
@@ -372,14 +373,15 @@ async def test_v1_wire_shape_uses_deployment_alias(route, wire, deployed_model, 
     try:
         assert info.adapter.substrate_type() == family
         assert info.capabilities.structured_output_mode == StructuredOutputMode(mode)
+        messages = JSON_MESSAGES if mode == "json_object" else MESSAGES
         kwargs = {"format": "json"} if mode == "json_object" else {}
-        await info.adapter.get_response(info.client, info.model, MESSAGES, max_tokens=128, **kwargs)
+        await info.adapter.get_response(info.client, info.model, messages, max_tokens=128, **kwargs)
         [request] = wire.requests
         assert request.url.host == f"{TEST_RESOURCE}.{host}"
         assert request.url.path == "/openai/v1/chat/completions"
         assert not request.url.query
         expected = {
-            "model": route["model"], "messages": MESSAGES, "max_completion_tokens": 128, "store": False,
+            "model": route["model"], "messages": messages, "max_completion_tokens": 128, "store": False,
         }
         if mode == "json_object":
             expected["response_format"] = {"type": "json_object"}
@@ -757,7 +759,7 @@ async def test_foundry_json_object_mode_advertises_no_typed_output(route, wire):
     try:
         assert info.capabilities.structured_output_mode == StructuredOutputMode.JSON_OBJECT
         assert info.capabilities.supports_structured_output is False
-        await info.adapter.get_response(info.client, info.model, MESSAGES, format="json")
+        await info.adapter.get_response(info.client, info.model, JSON_MESSAGES, format="json")
         [request] = wire.requests
         assert json.loads(request.content)["response_format"] == {"type": "json_object"}
         with pytest.raises(ValueError, match="JSON Schema structured output"):
@@ -970,7 +972,7 @@ async def test_deepseek_preserves_literal_think_tags(route, wire, prefix, answer
     wire.frames = [*(chunk({"content": text}) for text in prefix + answer_chunks), chunk({}, reason="stop")]
     expected = "".join(answer_chunks)
     try:
-        result = await info.adapter.get_response(info.client, info.model, MESSAGES, format="json")
+        result = await info.adapter.get_response(info.client, info.model, JSON_MESSAGES, format="json")
         events = [item async for item in info.adapter.get_streaming_response(info.client, info.model, MESSAGES)]
         assert result.content == expected
         assert "".join(events[:-1]) == events[-1].content == expected
@@ -1680,9 +1682,17 @@ async def test_foundry_default_chain_never_builds_or_calls_managed_identity(rout
         await info.client.close()
 
 
-@pytest.mark.parametrize("path", ["text-stream", "tool-stream", "tool-handoff"])
-@pytest.mark.parametrize("mode", ["none", "json_object"])
-async def test_foundry_json_object_format_is_consistent_across_stream_paths(route, wire, path, mode):
+@pytest.mark.parametrize("path", ["nonstream", "text-stream", "tool-stream", "tool-handoff"])
+@pytest.mark.parametrize(("mode", "messages", "error"), [
+    pytest.param("none", JSON_MESSAGES, "JSON object structured output is disabled", id="disabled"),
+    pytest.param("json_object", MESSAGES, "Azure Foundry requires.*mention JSON", id="missing-json"),
+    pytest.param("json_object", JSON_MESSAGES, None, id="plain-text"),
+    pytest.param("json_object", [
+        {"role": "system", "content": [{"type": "text", "text": "Reply in jSoN"}]},
+        *MESSAGES,
+    ], None, id="text-part"),
+])
+async def test_foundry_json_object_format_is_consistent_across_paths(route, wire, path, mode, messages, error):
     info = foundry.AzureFoundryAdapter.create_provider({
         **route, "api_key": "explicit-key",
         "capabilities": {
@@ -1693,24 +1703,31 @@ async def test_foundry_json_object_format_is_consistent_across_stream_paths(rout
     answer = '{"status":"ok"}'
     wire.reply["choices"][0]["message"]["content"] = answer
     wire.frames = [chunk({"content": answer}, reason="stop")]
-    options = {} if path == "text-stream" else {"tools": [TOOL]}
-    method = (
-        info.adapter.get_streaming_response if path == "text-stream"
-        else info.adapter.get_streaming_response_with_tools
-    )
+    async def generate():
+        if path == "nonstream":
+            return await info.adapter.get_response(info.client, info.model, messages, format="json")
+        if path == "text-stream":
+            stream = info.adapter.get_streaming_response(info.client, info.model, messages, format="json")
+        else:
+            stream = info.adapter.get_streaming_response_with_tools(
+                info.client, info.model, messages, format="json", tools=[TOOL],
+            )
+        events = [item async for item in stream]
+        return events[-1]
+
     try:
-        stream = method(info.client, info.model, MESSAGES, format="json", **options)
-        if mode == "none":
-            with pytest.raises(ValueError, match="JSON object structured output is disabled"):
-                _ = [item async for item in stream]
+        if error:
+            with pytest.raises(ValueError, match=error):
+                await generate()
             assert not wire.requests
         else:
-            events = [item async for item in stream]
-            assert events[-1].content == answer
+            result = await generate()
+            assert result.content == answer
             [request] = wire.requests
             body = json.loads(request.content)
+            assert body["messages"] == messages
             assert body["response_format"] == {"type": "json_object"}
-            assert body.get("stream", False) is (path != "tool-handoff")
+            assert body.get("stream", False) is (path in {"text-stream", "tool-stream"})
     finally:
         await info.client.close()
 
