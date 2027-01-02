@@ -2,9 +2,11 @@
 
 import asyncio
 import ipaddress
+import os
 import re
 import socket
 import sys
+import urllib.request
 from contextlib import contextmanager
 
 import aiohttp
@@ -226,3 +228,38 @@ def test_network_guard_permits_socketpair_fallback():
                 reader.settimeout(1)
                 writer.sendall(b"x")
                 assert reader.recv(1) == b"x"
+
+
+@pytest.fixture(scope="module", params=["HTTPS_PROXY", "https_proxy", "Https_Proxy", "system"])
+def ambient_https_proxy(request):
+    """Install a loopback proxy before the function-scoped guard runs."""
+    with socket.socket() as listener, pytest.MonkeyPatch.context() as ambient:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.setblocking(False)
+        proxy_url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+
+        for name in tuple(os.environ):
+            if name.upper() in {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}:
+                ambient.delenv(name)
+
+        if request.param == "system":
+            discovery = {"darwin": "getproxies_macosx_sysconf", "win32": "getproxies_registry"}.get(sys.platform)
+            if discovery is None:
+                pytest.skip("urllib has no system proxy fallback on this platform")
+            ambient.setattr(urllib.request, discovery, lambda: {"https": proxy_url})
+        else:
+            ambient.setenv(request.param, proxy_url)
+        yield listener
+
+
+def test_network_guard_ignores_ambient_https_proxy(ambient_https_proxy):
+    with httpx.Client(timeout=0.25) as client:
+        try:
+            with blocked("socket.getaddrinfo", UNMOCKED_HOST):
+                client.get(f"https://{UNMOCKED_HOST}/")
+        finally:
+            with pytest.raises(BlockingIOError):
+                connection, _ = ambient_https_proxy.accept()
+                with connection:
+                    pytest.fail("The ambient HTTPS proxy accepted a connection")

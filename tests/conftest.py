@@ -1,8 +1,10 @@
 """Keep provider tests on loopback or their mock transports."""
 
 import ipaddress
+import os
 import socket
 import sys
+import urllib.request
 from asyncio.proactor_events import BaseProactorEventLoop
 from asyncio.selector_events import BaseSelectorEventLoop
 
@@ -14,6 +16,15 @@ if sys.platform == "win32":
 
 @pytest.fixture(autouse=True)
 def block_external_network(monkeypatch, request):
+    for variable in tuple(os.environ):
+        if variable.upper() in {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}:
+            monkeypatch.delenv(variable, raising=False)
+
+    # urllib falls back to system proxies on macOS and Windows after clearing the environment.
+    for discovery in ("getproxies_macosx_sysconf", "getproxies_registry"):
+        if hasattr(urllib.request, discovery):
+            monkeypatch.setattr(urllib.request, discovery, dict)
+
     def blocked(operation, host):
         pytest.fail(
             f"{request.node.nodeid} blocked external network via {operation} for {host!r}. "
