@@ -132,26 +132,39 @@ def block_external_network(monkeypatch, request):
 
         monkeypatch.setattr(socket.socket, "sendmsg", sendmsg)
 
-    def guard_loop_connect(loop_type):
+    def guard_loop_operations(loop_type):
         native_sock_connect = loop_type.sock_connect
+        native_sock_sendto = loop_type.sock_sendto
 
         async def sock_connect(loop, sock, address):
             address = check_destination(sock, "asyncio.sock_connect", address, allow_localhost=True)
             return await native_sock_connect(loop, sock, address)
 
+        async def sock_sendto(loop, sock, data, address):
+            check_destination(sock, "asyncio.sock_sendto", address)
+            return await native_sock_sendto(loop, sock, data, address)
+
         monkeypatch.setattr(loop_type, "sock_connect", sock_connect)
+        monkeypatch.setattr(loop_type, "sock_sendto", sock_sendto)
 
     for loop_type in (BaseSelectorEventLoop, BaseProactorEventLoop):
-        guard_loop_connect(loop_type)
+        guard_loop_operations(loop_type)
 
     if sys.platform == "win32":
         native_proactor_connect = IocpProactor.connect
+        native_proactor_sendto = IocpProactor.sendto
 
         def proactor_connect(proactor, conn, address):
             check_destination(conn, "asyncio.IocpProactor.connect", address)
             return native_proactor_connect(proactor, conn, address)
 
+        def proactor_sendto(proactor, conn, buf, flags=0, addr=None):
+            if addr is not None:
+                check_destination(conn, "asyncio.IocpProactor.sendto", addr)
+            return native_proactor_sendto(proactor, conn, buf, flags, addr)
+
         monkeypatch.setattr(IocpProactor, "connect", proactor_connect)
+        monkeypatch.setattr(IocpProactor, "sendto", proactor_sendto)
 
     monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
     monkeypatch.setattr(socket, "gethostbyname", gethostbyname)

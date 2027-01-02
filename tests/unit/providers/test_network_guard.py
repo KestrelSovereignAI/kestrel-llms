@@ -97,6 +97,31 @@ def test_network_guard_blocks_windows_proactor_connect():
         runner.run(connect())
 
 
+async def test_network_guard_checks_loop_sock_sendto_destination():
+    loop = asyncio.get_running_loop()
+    with socket.socket(type=socket.SOCK_DGRAM) as reader, socket.socket(type=socket.SOCK_DGRAM) as writer:
+        reader.bind(("127.0.0.1", 0))
+        reader.settimeout(1)
+        writer.setblocking(False)
+        with blocked("asyncio.sock_sendto", TEST_NET_ADDRESS):
+            await loop.sock_sendto(writer, b"x", (TEST_NET_ADDRESS, 443))
+        assert await loop.sock_sendto(writer, b"x", reader.getsockname()) == 1
+        assert reader.recv(1) == b"x"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows ProactorEventLoop")
+def test_network_guard_blocks_windows_proactor_sendto():
+    async def sendto():
+        loop = asyncio.get_running_loop()
+        with socket.socket(type=socket.SOCK_DGRAM) as sock:
+            sock.setblocking(False)
+            with blocked("asyncio.IocpProactor.sendto", TEST_NET_ADDRESS):
+                await loop._proactor.sendto(sock, b"x", addr=(TEST_NET_ADDRESS, 443))
+
+    with asyncio.Runner(loop_factory=asyncio.ProactorEventLoop) as runner:
+        runner.run(sendto())
+
+
 @pytest.mark.parametrize("host", [TEST_NET_ADDRESS, TEST_NET_IPV6_ADDRESS])
 def test_network_guard_blocks_create_connection(host):
     with blocked("socket.getaddrinfo", host):
