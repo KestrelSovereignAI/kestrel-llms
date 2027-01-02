@@ -1,5 +1,6 @@
 """Exercise the shared guard through transports, resolvers, and sockets."""
 
+import _socket
 import asyncio
 import ipaddress
 import os
@@ -126,13 +127,44 @@ async def test_network_guard_blocks_datagram_transport_sendto(monkeypatch):
         assert not errors, "Datagram send was reported to the loop exception handler"
 
 
+def test_network_guard_blocks_supplied_datagram_socket_peer():
+    sends = []
+
+    class ProbeSocket(socket.socket):
+        def send(self, data, *args):
+            sends.append(data)
+            return len(data)
+
+        sendto = send
+
+    async def exercise():
+        with ProbeSocket(type=socket.SOCK_DGRAM) as sock:
+            # Set the UDP peer natively. ProbeSocket intercepts either send path before I/O.
+            _socket.socket.connect(sock, (TEST_NET_ADDRESS, 9))
+            loop = asyncio.get_running_loop()
+            transport, _ = await loop.create_datagram_endpoint(asyncio.DatagramProtocol, sock=sock)
+            try:
+                with blocked("asyncio.DatagramTransport.sendto", TEST_NET_ADDRESS):
+                    transport.sendto(b"x", ("127.0.0.1", 9))
+            finally:
+                transport.close()
+                assert not sends, "Datagram transport reached the socket send path"
+
+    # Use the selector transport on Windows too, where the default is Proactor.
+    with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+        runner.run(exercise())
+
+
 @pytest.mark.parametrize(
     "transport_type", [_SelectorDatagramTransport, _ProactorDatagramTransport], ids=["selector", "proactor"],
 )
 def test_network_guard_blocks_connected_datagram_transport_peer(transport_type):
     # Calling sendto on a disconnected stub exercises both class wrappers without native I/O.
+    def getpeername():
+        raise OSError("socket is disconnected")
+
     peer = (TEST_NET_ADDRESS, 9)
-    extra = {"socket": SimpleNamespace(family=socket.AF_INET), "peername": peer}
+    extra = {"socket": SimpleNamespace(family=socket.AF_INET, getpeername=getpeername), "peername": peer}
     transport = SimpleNamespace(_address=peer, _conn_lost=1, get_extra_info=extra.get)
     with blocked("asyncio.DatagramTransport.sendto", TEST_NET_ADDRESS):
         transport_type.sendto(transport, b"x")

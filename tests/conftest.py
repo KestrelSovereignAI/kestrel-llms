@@ -166,9 +166,16 @@ def block_external_network(monkeypatch, request):
         native_sendto = transport_type.sendto
 
         def sendto(transport, data, addr=None):
+            sock = transport.get_extra_info("socket")
+            try:
+                peer = sock.getpeername()
+            except OSError:
+                peer = None
+            if peer is not None:
+                check_socket_address(sock, "asyncio.DatagramTransport.sendto", peer)
+
             destination = addr if addr is not None else transport._address or transport.get_extra_info("peername")
-            if destination is not None:
-                sock = transport.get_extra_info("socket")
+            if destination is not None and destination != peer:
                 check_socket_address(sock, "asyncio.DatagramTransport.sendto", destination)
             return native_sendto(transport, data, addr)
 
