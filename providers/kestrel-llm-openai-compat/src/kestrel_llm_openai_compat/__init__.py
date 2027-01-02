@@ -7,6 +7,7 @@ import math
 import re
 from contextlib import aclosing
 from decimal import Decimal, InvalidOperation
+from hashlib import sha256
 from typing import (
     Any,
     AsyncIterator,
@@ -208,6 +209,18 @@ def strict_json_schema(response_format: Type[BaseModel]) -> Dict[str, Any]:
     return schema
 
 
+def _wire_schema_name(name: str) -> str:
+    max_length = 64
+    sanitized = re.sub(r"[^A-Za-z0-9_-]", "_", name)
+    if sanitized == name and 1 <= len(name) <= max_length:
+        return name
+
+    # Hash the original so names with a shared sanitized or truncated prefix stay distinct.
+    suffix = "_" + sha256(name.encode("utf-8")).hexdigest()[:12]
+    prefix = (sanitized or "schema")[:max_length - len(suffix)]
+    return prefix + suffix
+
+
 def completion_kwargs(
     format: Optional[str],
     tools: Optional[List[Dict[str, Any]]],
@@ -230,7 +243,7 @@ def completion_kwargs(
         extra["response_format"] = {
             "type": "json_schema",
             "json_schema": {
-                "name": response_format.__name__,
+                "name": _wire_schema_name(response_format.__name__),
                 "schema": schema,
                 "strict": True,
             },

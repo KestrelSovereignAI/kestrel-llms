@@ -1,9 +1,10 @@
 """Verify Azure Foundry auth and Chat Completions on the real SDK request path."""
 
 import json
+import re
 import time
 from types import SimpleNamespace
-from typing import Literal, Optional
+from typing import Generic, Literal, Optional, TypeVar
 from unittest.mock import AsyncMock, Mock, call
 
 import aiohttp
@@ -13,7 +14,7 @@ from azure.core.credentials import AccessToken
 from azure.core.exceptions import ClientAuthenticationError
 from azure.core.pipeline.policies import _authentication
 from azure.identity import CredentialUnavailableError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, create_model
 
 import kestrel_llm_azure_foundry as foundry
 from completion_peer import chunk, openai_response
@@ -653,6 +654,59 @@ def test_foundry_strict_schema_normalization_is_opt_in():
 
     with pytest.raises(ValueError, match="arbitrary object properties"):
         completion_kwargs(None, None, ArbitraryKeys, {}, strict_schema=True)
+
+
+async def test_foundry_generic_response_model_builds_a_valid_wire_name(route, wire):
+    item_type = TypeVar("item_type")
+
+    class Envelope(BaseModel, Generic[item_type]):
+        value: item_type
+
+    response_model = Envelope[int]
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key", "capabilities": {"structured_output": "json_schema"},
+    })
+    answer = '{"value":42}'
+    wire.reply["choices"][0]["message"]["content"] = answer
+    try:
+        result = await info.adapter.get_response(info.client, info.model, MESSAGES, response_format=response_model)
+        assert result.content == answer
+        [request] = wire.requests
+        wire_schema = json.loads(request.content)["response_format"]["json_schema"]
+        assert re.fullmatch(r"[A-Za-z0-9_-]{1,64}", wire_schema["name"])
+        assert wire_schema["name"].startswith("Envelope_int_")
+        assert wire_schema["schema"] == {**response_model.model_json_schema(), "additionalProperties": False}
+    finally:
+        await info.client.close()
+
+
+@pytest.mark.parametrize(("left", "right"), [
+    ("A" * 64 + "Left", "A" * 64 + "Right"),
+    ("Envelope[int]", "Envelope<int>"),
+    ("", "_"),
+], ids=["truncated", "replaced", "empty"])
+def test_completion_kwargs_disambiguates_normalized_schema_names(left, right):
+    from kestrel_llm_openai_compat import completion_kwargs
+
+    def wire_name(model_name):
+        model = create_model(model_name, value=(int, ...))
+        return completion_kwargs(None, None, model, {})["response_format"]["json_schema"]["name"]
+
+    left_name = wire_name(left)
+    right_name = wire_name(right)
+    assert re.fullmatch(r"[A-Za-z0-9_-]{1,64}", left_name)
+    assert re.fullmatch(r"[A-Za-z0-9_-]{1,64}", right_name)
+    assert left_name != right_name
+    assert wire_name(left) == left_name
+    assert wire_name(right) == right_name
+
+
+@pytest.mark.parametrize("name", ["Answer-v1_2", "A" * 64])
+def test_completion_kwargs_preserves_compliant_schema_names(name):
+    from kestrel_llm_openai_compat import completion_kwargs
+
+    model = create_model(name, value=(int, ...))
+    assert completion_kwargs(None, None, model, {})["response_format"]["json_schema"]["name"] == name
 
 
 class UniqueTags(BaseModel):
