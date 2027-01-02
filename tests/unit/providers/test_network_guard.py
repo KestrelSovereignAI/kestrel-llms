@@ -144,6 +144,21 @@ def test_network_guard_resolves_loopback_with_legacy_functions(host):
     assert socket.gethostbyname_ex(host) == (host, [], ["127.0.0.1"])
 
 
+@pytest.mark.parametrize("method", ["gethostbyaddr", "getnameinfo"])
+def test_network_guard_blocks_nonloopback_reverse_dns(method):
+    args = ((TEST_NET_ADDRESS, 443), 0) if method == "getnameinfo" else (TEST_NET_ADDRESS,)
+    with blocked(f"socket.{method}", TEST_NET_ADDRESS):
+        getattr(socket, method)(*args)
+
+
+@pytest.mark.parametrize("address", [("127.0.0.2", 443), ("::1", 443, 0, 0)], ids=["ipv4", "ipv6"])
+def test_network_guard_returns_loopback_reverse_dns(address):
+    host = address[0]
+    assert socket.gethostbyaddr(host) == ("localhost", [], [host])
+    assert socket.getnameinfo(address, 0) == ("localhost", "443")
+    assert socket.getnameinfo(address, socket.NI_NUMERICHOST | socket.NI_NUMERICSERV) == (host, "443")
+
+
 def test_network_guard_permits_loopback_round_trip():
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))

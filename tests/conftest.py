@@ -76,6 +76,18 @@ def block_external_network(monkeypatch, request):
         name, address = resolve_ipv4(host, "socket.gethostbyname_ex")
         return name, [], [address]
 
+    def gethostbyaddr(host):
+        name = loopback_host(host, "socket.gethostbyaddr", allow_localhost=True)
+        address = "127.0.0.1" if name == "localhost" else name
+        return "localhost", [], [address]
+
+    def getnameinfo(sockaddr, flags):
+        if not isinstance(sockaddr, tuple) or len(sockaddr) not in (2, 3, 4):
+            blocked("socket.getnameinfo", sockaddr)
+        host = loopback_host(sockaddr[0], "socket.getnameinfo")
+        name = host if flags & socket.NI_NUMERICHOST else "localhost"
+        return name, str(sockaddr[1])
+
     def check_destination(sock, operation, address, *, allow_localhost=False):
         if sock.family in (socket.AF_INET, socket.AF_INET6):
             if not isinstance(address, tuple) or not address:
@@ -133,3 +145,5 @@ def block_external_network(monkeypatch, request):
     monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
     monkeypatch.setattr(socket, "gethostbyname", gethostbyname)
     monkeypatch.setattr(socket, "gethostbyname_ex", gethostbyname_ex)
+    monkeypatch.setattr(socket, "gethostbyaddr", gethostbyaddr)
+    monkeypatch.setattr(socket, "getnameinfo", getnameinfo)
