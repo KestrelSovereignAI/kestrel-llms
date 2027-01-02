@@ -361,7 +361,11 @@ async def test_disabled_capabilities_and_storage_are_rejected_before_io(route, w
 
 
 @pytest.mark.parametrize(("deployed_model", "host", "family", "mode"), [
+    ("gpt-4o", "openai.azure.com", "gpt", "none"),
     ("gpt-5-mini", "openai.azure.com", "gpt", "none"),
+    ("gpt-5.1", "openai.azure.com", "gpt", "none"),
+    ("gpt-5.2", "openai.azure.com", "gpt", "none"),
+    ("gpt-5.4", "openai.azure.com", "gpt", "none"),
     ("DeepSeek-V4-Flash", "services.ai.azure.com", "deepseek", "json_object"),
     ("DeepSeek-V4-Pro", "openai.azure.com", "deepseek", "json_object"),
 ])
@@ -2050,8 +2054,11 @@ async def test_foundry_managed_identity_builds_container_apps_platform_credentia
 
 @pytest.mark.parametrize("model", [
     "gpt-image-1", "gpt-4o-realtime-preview", "gpt-audio-mini", "gpt-4o-transcribe", "gpt-4o-mini-tts",
-], ids=["image", "realtime", "audio", "transcribe", "tts"])
-async def test_foundry_refuses_specialized_gpt_deployment_models_at_load(route, wire, model):
+    "gpt-5-codex", "gpt-5.1-codex", "gpt-5.1-codex-mini", "gpt-5.1-codex-max",
+    "gpt-5.2-codex", "gpt-5.3-codex", "codex-mini",
+    "gpt-5-pro", "gpt-5.4-pro", "o3-pro", "computer-use-preview",
+])
+async def test_foundry_refuses_specialized_deployment_models_at_load(route, wire, model):
     info = None
     try:
         with pytest.raises(ValueError, match="deployment_model.*Chat Completions") as caught:

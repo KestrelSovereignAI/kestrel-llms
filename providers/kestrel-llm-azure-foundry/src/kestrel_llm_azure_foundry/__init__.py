@@ -56,6 +56,13 @@ _ENTRA_AUDIENCES = (_DEFAULT_ENTRA_AUDIENCE, "https://ai.azure.com/.default")
 _ENDPOINT = re.compile(
     r"https://[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.(?:openai|services\.ai)\.azure\.com/openai/v1/?"
 )
+# Specialized GPT variants and Responses-only deployments cannot serve this text route.
+# https://learn.microsoft.com/en-us/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure
+# https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/responses#supported-models
+_NON_CHAT_DEPLOYMENT = re.compile(
+    r"gpt-(?:[a-z0-9._-]*-)?(?:image|realtime|audio|transcribe|tts)(?:-|$)"
+    r"|(?:gpt-5(?:\.[123])?-codex|gpt-5(?:\.4)?-pro|codex-mini|o3-pro|computer-use-preview)(?:-|$)"
+)
 _DEPLOYMENT_TYPES = ("Standard", "DataZoneStandard", "GlobalStandard")
 _BOOLEAN_CAPABILITIES = ("tools", "streaming", "streaming_tools", "vision", "reasoning_control")
 _STRUCTURED_MODES = (
@@ -226,12 +233,11 @@ def _model_family(config: dict[str, Any]) -> str:
     deployed_model = config.get("deployment_model")
     if isinstance(deployed_model, str):
         model = deployed_model.casefold()
+        if _NON_CHAT_DEPLOYMENT.match(model):
+            raise ValueError(
+                f"Azure Foundry deployment_model {deployed_model!r} is unsupported by the text Chat Completions route."
+            )
         if re.fullmatch(r"gpt-[a-z0-9._-]+", model):
-            # Specialized GPT families are outside this text Chat Completions route.
-            if re.search(r"-(?:image|realtime|audio|transcribe|tts)(?:-|$)", model):
-                raise ValueError(
-                    f"Azure Foundry deployment_model {deployed_model!r} is unsupported by the text Chat Completions route."
-                )
             return "gpt"
         if model in {"deepseek-v4-flash", "deepseek-v4-pro"}:
             return "deepseek"
