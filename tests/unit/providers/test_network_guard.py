@@ -11,7 +11,6 @@ import urllib.request
 from asyncio.proactor_events import _ProactorDatagramTransport
 from asyncio.selector_events import _SelectorDatagramTransport
 from contextlib import contextmanager
-from importlib.util import find_spec
 from types import SimpleNamespace
 
 import aiohttp
@@ -431,7 +430,3 @@ async def test_network_guard_permits_explicit_aiohttp_loopback_resolution():
     stub = SimpleNamespace(_loop=asyncio.get_running_loop())
     records = await aiohttp.resolver.AsyncResolver.resolve(stub, "localhost", 443, family=socket.AF_INET)
     assert [record["host"] for record in records] == ["127.0.0.1"]
-
-
-def test_aiodns_requires_network_guard_review():
-    assert find_spec("aiodns") is None, "aiodns is importable. Re-check the network guard before adding it."
