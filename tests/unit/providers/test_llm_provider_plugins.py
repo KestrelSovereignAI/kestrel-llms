@@ -70,7 +70,7 @@ def test_kimi_accepts_kimi_api_key_alias(monkeypatch):
     monkeypatch.setenv("KIMI_API_KEY", "sk-kimi")
 
     with patch.object(kestrel_llm_kimi.openai, "AsyncOpenAI") as async_openai:
-        kestrel_llm_kimi.KimiAdapter.create_provider({})
+        kestrel_llm_kimi.KimiAdapter.create_provider({"base_url": "https://provider.example.invalid"})
 
     assert async_openai.call_args.kwargs["api_key"] == "sk-kimi"
 
@@ -78,7 +78,7 @@ def test_kimi_accepts_kimi_api_key_alias(monkeypatch):
 async def test_vertex_factory_uses_api_key_mode(monkeypatch):
     from kestrel_llm_vertex import VertexAIAdapter, VertexClient
     monkeypatch.setenv("GOOGLE_API_KEY", "sk-google")
-    info = VertexAIAdapter.create_provider({})
+    info = VertexAIAdapter.create_provider({"base_url": "https://provider.example.invalid"})
     try:
         assert info.name == "vertex_ai:api"
         assert info.vendor == "vertex_ai" and info.route == "api"
@@ -93,7 +93,7 @@ async def test_vertex_factory_accepts_gemini_api_key_alias(monkeypatch):
     from kestrel_llm_vertex import VertexAIAdapter
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     monkeypatch.setenv("GEMINI_API_KEY", "sk-gemini")
-    info = VertexAIAdapter.create_provider({})
+    info = VertexAIAdapter.create_provider({"base_url": "https://provider.example.invalid"})
     try:
         assert info.client.genai.aio is not None
     finally:
@@ -108,7 +108,7 @@ async def test_vertex_factory_uses_vertex_project_mode(monkeypatch):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "kestrel-project")
     monkeypatch.setattr(google.auth, "default", lambda **kwargs: (AnonymousCredentials(), "kestrel-project"))
-    info = VertexAIAdapter.create_provider({"location": "us-east5"})
+    info = VertexAIAdapter.create_provider({"location": "us-east5", "base_url": "https://provider.example.invalid"})
     try:
         assert info.client.genai.vertexai is True
     finally:
