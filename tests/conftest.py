@@ -32,11 +32,13 @@ def block_external_network(monkeypatch, request):
             pytrace=False,
         )
 
-    def loopback_host(host, operation, *, allow_localhost=False):
+    def loopback_host(host, operation, *, allow_localhost=False, allow_wildcard=False):
         name = host.decode("ascii", errors="backslashreplace") if isinstance(host, bytes) else host
         if isinstance(name, str):
             if allow_localhost and name.lower() in {"localhost", "localhost."}:
                 return "localhost"
+            if allow_wildcard and name in {"", "0.0.0.0", "::"}:
+                return name
             try:
                 address = ipaddress.ip_address(name)
                 if (address.version == 4 and address.is_loopback) or address == ipaddress.IPv6Address("::1"):
@@ -99,11 +101,13 @@ def block_external_network(monkeypatch, request):
         name = host if flags & socket.NI_NUMERICHOST else "localhost"
         return name, str(sockaddr[1])
 
-    def check_destination(sock, operation, address, *, allow_localhost=False):
+    def check_socket_address(sock, operation, address, *, allow_localhost=False, allow_wildcard=False):
         if sock.family in (socket.AF_INET, socket.AF_INET6):
             if not isinstance(address, tuple) or not address:
                 blocked(operation, address)
-            name = loopback_host(address[0], operation, allow_localhost=allow_localhost)
+            name = loopback_host(
+                address[0], operation, allow_localhost=allow_localhost, allow_wildcard=allow_wildcard,
+            )
             if name == "localhost":
                 host = "::1" if sock.family == socket.AF_INET6 else "127.0.0.1"
                 return (host, *address[1:])
@@ -114,7 +118,7 @@ def block_external_network(monkeypatch, request):
 
         def guarded(sock, *args):
             if args:
-                check_destination(sock, f"socket.{method}", args[-1])
+                check_socket_address(sock, f"socket.{method}", args[-1])
             return operation(sock, *args)
 
         return guarded
@@ -122,12 +126,20 @@ def block_external_network(monkeypatch, request):
     for method in ("connect", "connect_ex", "sendto"):
         monkeypatch.setattr(socket.socket, method, guard_socket_operation(method))
 
+    native_bind = socket.socket.bind
+
+    def bind(sock, address, /):
+        address = check_socket_address(sock, "socket.bind", address, allow_localhost=True, allow_wildcard=True)
+        return native_bind(sock, address)
+
+    monkeypatch.setattr(socket.socket, "bind", bind)
+
     if hasattr(socket.socket, "sendmsg"):
         native_sendmsg = socket.socket.sendmsg
 
         def sendmsg(sock, buffers, ancdata=(), flags=0, address=None, /):
             if address is not None:
-                check_destination(sock, "socket.sendmsg", address)
+                check_socket_address(sock, "socket.sendmsg", address)
             return native_sendmsg(sock, buffers, ancdata, flags, address)
 
         monkeypatch.setattr(socket.socket, "sendmsg", sendmsg)
@@ -137,11 +149,11 @@ def block_external_network(monkeypatch, request):
         native_sock_sendto = loop_type.sock_sendto
 
         async def sock_connect(loop, sock, address):
-            address = check_destination(sock, "asyncio.sock_connect", address, allow_localhost=True)
+            address = check_socket_address(sock, "asyncio.sock_connect", address, allow_localhost=True)
             return await native_sock_connect(loop, sock, address)
 
         async def sock_sendto(loop, sock, data, address):
-            check_destination(sock, "asyncio.sock_sendto", address)
+            check_socket_address(sock, "asyncio.sock_sendto", address)
             return await native_sock_sendto(loop, sock, data, address)
 
         monkeypatch.setattr(loop_type, "sock_connect", sock_connect)
@@ -155,12 +167,12 @@ def block_external_network(monkeypatch, request):
         native_proactor_sendto = IocpProactor.sendto
 
         def proactor_connect(proactor, conn, address):
-            check_destination(conn, "asyncio.IocpProactor.connect", address)
+            check_socket_address(conn, "asyncio.IocpProactor.connect", address)
             return native_proactor_connect(proactor, conn, address)
 
         def proactor_sendto(proactor, conn, buf, flags=0, addr=None):
             if addr is not None:
-                check_destination(conn, "asyncio.IocpProactor.sendto", addr)
+                check_socket_address(conn, "asyncio.IocpProactor.sendto", addr)
             return native_proactor_sendto(proactor, conn, buf, flags, addr)
 
         monkeypatch.setattr(IocpProactor, "connect", proactor_connect)

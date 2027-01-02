@@ -143,6 +143,28 @@ def test_network_guard_blocks_implicit_socket_dns():
             sock.connect((UNMOCKED_HOST, 443))
 
 
+@pytest.mark.parametrize("host", [UNMOCKED_HOST, TEST_NET_ADDRESS])
+def test_network_guard_blocks_nonloopback_bind(host):
+    with socket.socket() as sock:
+        with blocked("socket.bind", host):
+            sock.bind((host, 0))
+
+
+@pytest.mark.parametrize(("family", "host", "bound_host"), [
+    (socket.AF_INET, "localhost", "127.0.0.1"),
+    (socket.AF_INET, "", "0.0.0.0"),
+    (socket.AF_INET, "0.0.0.0", "0.0.0.0"),
+    (socket.AF_INET6, "localhost", "::1"),
+    (socket.AF_INET6, "::", "::"),
+])
+def test_network_guard_permits_loopback_and_wildcard_binds(family, host, bound_host):
+    if family == socket.AF_INET6 and not socket.has_ipv6:
+        pytest.skip("requires IPv6 sockets")
+    with socket.socket(family) as sock:
+        sock.bind((host, 0))
+        assert sock.getsockname()[0] == bound_host
+
+
 def test_network_guard_blocks_ipv4_mapped_addresses():
     host = "::ffff:127.0.0.1"
     with blocked("socket.getaddrinfo", host):
