@@ -8,6 +8,8 @@ import socket
 import sys
 import urllib.request
 from contextlib import contextmanager
+from importlib.util import find_spec
+from types import SimpleNamespace
 
 import aiohttp
 import httpx
@@ -310,3 +312,50 @@ def test_network_guard_ignores_ambient_https_proxy(ambient_https_proxy):
                 connection, _ = ambient_https_proxy.accept()
                 with connection:
                     pytest.fail("The ambient HTTPS proxy accepted a connection")
+
+
+@pytest.fixture(scope="module")
+def async_resolver_default():
+    def unexpected_async_resolver(self, *args, **kwargs):
+        pytest.fail("TCPConnector tried to construct the c-ares resolver")
+
+    with pytest.MonkeyPatch.context() as installed:
+        installed.setattr(aiohttp.resolver, "DefaultResolver", aiohttp.resolver.AsyncResolver)
+        # connector binds its own alias when imported.
+        installed.setattr(aiohttp.connector, "DefaultResolver", aiohttp.resolver.DefaultResolver)
+        installed.setattr(aiohttp.resolver.AsyncResolver, "__init__", unexpected_async_resolver)
+        yield
+
+
+@pytest.mark.usefixtures("async_resolver_default")
+async def test_network_guard_pins_aiohttp_threaded_resolver():
+    async with aiohttp.TCPConnector() as connector:
+        assert isinstance(connector._resolver, aiohttp.resolver.ThreadedResolver)
+
+
+@pytest.mark.parametrize("method", ["resolve", "_resolve_with_query"])
+async def test_network_guard_blocks_explicit_aiohttp_async_resolver(method):
+    calls = []
+
+    async def getaddrinfo(host, **kwargs):
+        calls.append(host)
+        return SimpleNamespace(nodes=[])
+
+    async def query(host, qtype):
+        calls.append(host)
+        return []
+
+    stub = SimpleNamespace(_resolver=SimpleNamespace(getaddrinfo=getaddrinfo, query=query))
+    with blocked("aiohttp.AsyncResolver.resolve", UNMOCKED_HOST):
+        await getattr(aiohttp.resolver.AsyncResolver, method)(stub, UNMOCKED_HOST, 443)
+    assert calls == []
+
+
+async def test_network_guard_permits_explicit_aiohttp_loopback_resolution():
+    stub = SimpleNamespace(_loop=asyncio.get_running_loop())
+    records = await aiohttp.resolver.AsyncResolver.resolve(stub, "localhost", 443, family=socket.AF_INET)
+    assert [record["host"] for record in records] == ["127.0.0.1"]
+
+
+def test_aiodns_requires_network_guard_review():
+    assert find_spec("aiodns") is None, "aiodns is importable. Re-check the network guard before adding it."

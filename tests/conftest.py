@@ -183,3 +183,20 @@ def block_external_network(monkeypatch, request):
     monkeypatch.setattr(socket, "gethostbyname_ex", gethostbyname_ex)
     monkeypatch.setattr(socket, "gethostbyaddr", gethostbyaddr)
     monkeypatch.setattr(socket, "getnameinfo", getnameinfo)
+
+    try:
+        from aiohttp import connector, resolver
+    except ModuleNotFoundError as exc:
+        if exc.name != "aiohttp":
+            raise
+        return
+
+    monkeypatch.setattr(connector, "DefaultResolver", resolver.ThreadedResolver)
+
+    async def resolve_without_cares(self, host, port=0, family=socket.AF_INET):
+        loopback_host(host, "aiohttp.AsyncResolver.resolve", allow_localhost=True)
+        return await resolver.ThreadedResolver(loop=self._loop).resolve(host, port, family)
+
+    monkeypatch.setattr(resolver.AsyncResolver, "resolve", resolve_without_cares)
+    # AsyncResolver can assign this fallback directly to an instance's resolve method.
+    monkeypatch.setattr(resolver.AsyncResolver, "_resolve_with_query", resolve_without_cares)
