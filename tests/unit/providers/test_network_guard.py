@@ -1,6 +1,5 @@
 """Exercise the shared guard through transports, resolvers, and sockets."""
 
-import _socket
 import asyncio
 import ipaddress
 import os
@@ -130,6 +129,9 @@ def test_network_guard_blocks_supplied_datagram_socket_peer():
     sends = []
 
     class ProbeSocket(socket.socket):
+        def getpeername(self):
+            return TEST_NET_ADDRESS, 9
+
         def send(self, data, *args):
             sends.append(data)
             return len(data)
@@ -137,9 +139,10 @@ def test_network_guard_blocks_supplied_datagram_socket_peer():
         sendto = send
 
     async def exercise():
-        with ProbeSocket(type=socket.SOCK_DGRAM) as sock:
-            # Set the UDP peer natively. ProbeSocket intercepts either send path before I/O.
-            _socket.socket.connect(sock, (TEST_NET_ADDRESS, 9))
+        with socket.socket(type=socket.SOCK_DGRAM) as peer, ProbeSocket(type=socket.SOCK_DGRAM) as sock:
+            # Only the reported peer is non-loopback. The kernel sees a loopback connection.
+            peer.bind(("127.0.0.1", 0))
+            sock.connect(peer.getsockname())
             loop = asyncio.get_running_loop()
             transport, _ = await loop.create_datagram_endpoint(asyncio.DatagramProtocol, sock=sock)
             try:
