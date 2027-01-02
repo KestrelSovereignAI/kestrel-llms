@@ -1,9 +1,10 @@
 """Verify Azure Foundry auth and Chat Completions on the real SDK request path."""
 
 import json
+import re
 import time
 from types import SimpleNamespace
-from typing import Literal, Optional
+from typing import Generic, Literal, Optional, TypeVar
 from unittest.mock import AsyncMock, Mock, call
 
 import aiohttp
@@ -13,7 +14,7 @@ from azure.core.credentials import AccessToken
 from azure.core.exceptions import ClientAuthenticationError
 from azure.core.pipeline.policies import _authentication
 from azure.identity import CredentialUnavailableError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, create_model
 
 import kestrel_llm_azure_foundry as foundry
 from completion_peer import chunk, openai_response
@@ -28,6 +29,7 @@ class Answer(BaseModel):
 
 
 MESSAGES = [{"role": "user", "content": "Status?"}]
+JSON_MESSAGES = [{"role": "user", "content": "Reply in JSON"}]
 TOOL = {"type": "function", "function": {"name": "record"}}
 TEST_RESOURCE = "kestrel-unit-no-such-resource"
 
@@ -359,7 +361,11 @@ async def test_disabled_capabilities_and_storage_are_rejected_before_io(route, w
 
 
 @pytest.mark.parametrize(("deployed_model", "host", "family", "mode"), [
+    ("gpt-4o", "openai.azure.com", "gpt", "none"),
     ("gpt-5-mini", "openai.azure.com", "gpt", "none"),
+    ("gpt-5.1", "openai.azure.com", "gpt", "none"),
+    ("gpt-5.2", "openai.azure.com", "gpt", "none"),
+    ("gpt-5.4", "openai.azure.com", "gpt", "none"),
     ("DeepSeek-V4-Flash", "services.ai.azure.com", "deepseek", "json_object"),
     ("DeepSeek-V4-Pro", "openai.azure.com", "deepseek", "json_object"),
 ])
@@ -372,14 +378,15 @@ async def test_v1_wire_shape_uses_deployment_alias(route, wire, deployed_model, 
     try:
         assert info.adapter.substrate_type() == family
         assert info.capabilities.structured_output_mode == StructuredOutputMode(mode)
+        messages = JSON_MESSAGES if mode == "json_object" else MESSAGES
         kwargs = {"format": "json"} if mode == "json_object" else {}
-        await info.adapter.get_response(info.client, info.model, MESSAGES, max_tokens=128, **kwargs)
+        await info.adapter.get_response(info.client, info.model, messages, max_tokens=128, **kwargs)
         [request] = wire.requests
         assert request.url.host == f"{TEST_RESOURCE}.{host}"
         assert request.url.path == "/openai/v1/chat/completions"
         assert not request.url.query
         expected = {
-            "model": route["model"], "messages": MESSAGES, "max_completion_tokens": 128, "store": False,
+            "model": route["model"], "messages": messages, "max_completion_tokens": 128, "store": False,
         }
         if mode == "json_object":
             expected["response_format"] = {"type": "json_object"}
@@ -653,6 +660,59 @@ def test_foundry_strict_schema_normalization_is_opt_in():
         completion_kwargs(None, None, ArbitraryKeys, {}, strict_schema=True)
 
 
+async def test_foundry_generic_response_model_builds_a_valid_wire_name(route, wire):
+    item_type = TypeVar("item_type")
+
+    class Envelope(BaseModel, Generic[item_type]):
+        value: item_type
+
+    response_model = Envelope[int]
+    info = foundry.AzureFoundryAdapter.create_provider({
+        **route, "api_key": "explicit-key", "capabilities": {"structured_output": "json_schema"},
+    })
+    answer = '{"value":42}'
+    wire.reply["choices"][0]["message"]["content"] = answer
+    try:
+        result = await info.adapter.get_response(info.client, info.model, MESSAGES, response_format=response_model)
+        assert result.content == answer
+        [request] = wire.requests
+        wire_schema = json.loads(request.content)["response_format"]["json_schema"]
+        assert re.fullmatch(r"[A-Za-z0-9_-]{1,64}", wire_schema["name"])
+        assert wire_schema["name"].startswith("Envelope_int_")
+        assert wire_schema["schema"] == {**response_model.model_json_schema(), "additionalProperties": False}
+    finally:
+        await info.client.close()
+
+
+@pytest.mark.parametrize(("left", "right"), [
+    ("A" * 64 + "Left", "A" * 64 + "Right"),
+    ("Envelope[int]", "Envelope<int>"),
+    ("", "_"),
+], ids=["truncated", "replaced", "empty"])
+def test_completion_kwargs_disambiguates_normalized_schema_names(left, right):
+    from kestrel_llm_openai_compat import completion_kwargs
+
+    def wire_name(model_name):
+        model = create_model(model_name, value=(int, ...))
+        return completion_kwargs(None, None, model, {})["response_format"]["json_schema"]["name"]
+
+    left_name = wire_name(left)
+    right_name = wire_name(right)
+    assert re.fullmatch(r"[A-Za-z0-9_-]{1,64}", left_name)
+    assert re.fullmatch(r"[A-Za-z0-9_-]{1,64}", right_name)
+    assert left_name != right_name
+    assert wire_name(left) == left_name
+    assert wire_name(right) == right_name
+
+
+@pytest.mark.parametrize("name", ["Answer-v1_2", "A" * 64])
+def test_completion_kwargs_preserves_compliant_schema_names(name):
+    from kestrel_llm_openai_compat import completion_kwargs
+
+    model = create_model(name, value=(int, ...))
+    assert completion_kwargs(None, None, model, {})["response_format"]["json_schema"]["name"] == name
+
+
 class UniqueTags(BaseModel):
     tags: set[str]
 
@@ -757,7 +817,7 @@ async def test_foundry_json_object_mode_advertises_no_typed_output(route, wire):
     try:
         assert info.capabilities.structured_output_mode == StructuredOutputMode.JSON_OBJECT
         assert info.capabilities.supports_structured_output is False
-        await info.adapter.get_response(info.client, info.model, MESSAGES, format="json")
+        await info.adapter.get_response(info.client, info.model, JSON_MESSAGES, format="json")
         [request] = wire.requests
         assert json.loads(request.content)["response_format"] == {"type": "json_object"}
         with pytest.raises(ValueError, match="JSON Schema structured output"):
@@ -970,7 +1030,7 @@ async def test_deepseek_preserves_literal_think_tags(route, wire, prefix, answer
     wire.frames = [*(chunk({"content": text}) for text in prefix + answer_chunks), chunk({}, reason="stop")]
     expected = "".join(answer_chunks)
     try:
-        result = await info.adapter.get_response(info.client, info.model, MESSAGES, format="json")
+        result = await info.adapter.get_response(info.client, info.model, JSON_MESSAGES, format="json")
         events = [item async for item in info.adapter.get_streaming_response(info.client, info.model, MESSAGES)]
         assert result.content == expected
         assert "".join(events[:-1]) == events[-1].content == expected
@@ -1680,9 +1740,17 @@ async def test_foundry_default_chain_never_builds_or_calls_managed_identity(rout
         await info.client.close()
 
 
-@pytest.mark.parametrize("path", ["text-stream", "tool-stream", "tool-handoff"])
-@pytest.mark.parametrize("mode", ["none", "json_object"])
-async def test_foundry_json_object_format_is_consistent_across_stream_paths(route, wire, path, mode):
+@pytest.mark.parametrize("path", ["nonstream", "text-stream", "tool-stream", "tool-handoff"])
+@pytest.mark.parametrize(("mode", "messages", "error"), [
+    pytest.param("none", JSON_MESSAGES, "JSON object structured output is disabled", id="disabled"),
+    pytest.param("json_object", MESSAGES, "Azure Foundry requires.*mention JSON", id="missing-json"),
+    pytest.param("json_object", JSON_MESSAGES, None, id="plain-text"),
+    pytest.param("json_object", [
+        {"role": "system", "content": [{"type": "text", "text": "Reply in jSoN"}]},
+        *MESSAGES,
+    ], None, id="text-part"),
+])
+async def test_foundry_json_object_format_is_consistent_across_paths(route, wire, path, mode, messages, error):
     info = foundry.AzureFoundryAdapter.create_provider({
         **route, "api_key": "explicit-key",
         "capabilities": {
@@ -1693,24 +1761,31 @@ async def test_foundry_json_object_format_is_consistent_across_stream_paths(rout
     answer = '{"status":"ok"}'
     wire.reply["choices"][0]["message"]["content"] = answer
     wire.frames = [chunk({"content": answer}, reason="stop")]
-    options = {} if path == "text-stream" else {"tools": [TOOL]}
-    method = (
-        info.adapter.get_streaming_response if path == "text-stream"
-        else info.adapter.get_streaming_response_with_tools
-    )
+    async def generate():
+        if path == "nonstream":
+            return await info.adapter.get_response(info.client, info.model, messages, format="json")
+        if path == "text-stream":
+            stream = info.adapter.get_streaming_response(info.client, info.model, messages, format="json")
+        else:
+            stream = info.adapter.get_streaming_response_with_tools(
+                info.client, info.model, messages, format="json", tools=[TOOL],
+            )
+        events = [item async for item in stream]
+        return events[-1]
+
     try:
-        stream = method(info.client, info.model, MESSAGES, format="json", **options)
-        if mode == "none":
-            with pytest.raises(ValueError, match="JSON object structured output is disabled"):
-                _ = [item async for item in stream]
+        if error:
+            with pytest.raises(ValueError, match=error):
+                await generate()
             assert not wire.requests
         else:
-            events = [item async for item in stream]
-            assert events[-1].content == answer
+            result = await generate()
+            assert result.content == answer
             [request] = wire.requests
             body = json.loads(request.content)
+            assert body["messages"] == messages
             assert body["response_format"] == {"type": "json_object"}
-            assert body.get("stream", False) is (path != "tool-handoff")
+            assert body.get("stream", False) is (path in {"text-stream", "tool-stream"})
     finally:
         await info.client.close()
 
@@ -1979,8 +2054,11 @@ async def test_foundry_managed_identity_builds_container_apps_platform_credentia
 
 @pytest.mark.parametrize("model", [
     "gpt-image-1", "gpt-4o-realtime-preview", "gpt-audio-mini", "gpt-4o-transcribe", "gpt-4o-mini-tts",
-], ids=["image", "realtime", "audio", "transcribe", "tts"])
-async def test_foundry_refuses_specialized_gpt_deployment_models_at_load(route, wire, model):
+    "gpt-5-codex", "gpt-5.1-codex", "gpt-5.1-codex-mini", "gpt-5.1-codex-max",
+    "gpt-5.2-codex", "gpt-5.3-codex", "codex-mini",
+    "gpt-5-pro", "gpt-5.4-pro", "o3-pro", "computer-use-preview",
+])
+async def test_foundry_refuses_specialized_deployment_models_at_load(route, wire, model):
     info = None
     try:
         with pytest.raises(ValueError, match="deployment_model.*Chat Completions") as caught:
